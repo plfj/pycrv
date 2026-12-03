@@ -1,0 +1,1213 @@
+//! Reconstructs source constructs that leave only compiler metadata behind.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::instruction_execution::{binary, call};
+use super::structural_decompiler::{
+    DecodeResult, MAX_DEPTH, PLACEHOLDER, StructuralDecompiler, constant, name, strip_null,
+};
+use crate::ast::ast_nodes::{ExceptClause, ExprNode as Expr, StmtNode as Stmt};
+use crate::model::frozen_set_value::FrozenSetValue;
+use crate::model::op_codes::OpCodes as Op;
+use crate::model::python_code_object::{PythonCodeObject, PythonValue as Value};
+use crate::model::python_instruction::PythonInstruction;
+use crate::verification::bytecode_comparer::{BytecodeComparer, ConstantKey};
+
+pub(super) struct CompilerArtifacts {
+    used_constants: BTreeSet<usize>,
+    folded_constants: BTreeMap<usize, Expr>,
+}
+
+#[derive(Default)]
+struct DeadBranch {
+    names: Vec<String>,
+    literals: Vec<Option<Value>>,
+}
+
+impl DeadBranch {
+    fn statement(self) -> Stmt {
+        let mut body: Vec<_> = self
+            .names
+            .iter()
+            .map(|ident| expression_statement(name(ident)))
+            .collect();
+        body.extend(self.literals.into_iter().map(|value| {
+            expression_statement(Expr::ListExpr {
+                elements: vec![constant(value)],
+            })
+        }));
+        Stmt::IfStmt {
+            condition: Box::new(constant(Some(Value::Bool(false)))),
+            then_body: body,
+            else_body: Vec::new(),
+        }
+    }
+}
+
+impl CompilerArtifacts {
+    pub(super) fn new(code: &PythonCodeObject, version: (u32, u32)) -> Self {
+        let mut result = Self {
+            used_constants: BTreeSet::new(),
+            folded_constants: BTreeMap::new(),
+        };
+        let mut first_loads = vec![None; code.constants.len()];
+        for (position, instruction) in code.instructions.iter().enumerate() {
+            let Some(index) = instruction.op_arg.and_then(|arg| usize::try_from(arg).ok()) else {
+                continue;
+            };
+            let Some(first) = first_loads.get_mut(index) else {
+                continue;
+            };
+            match instruction.op_name.as_str() {
+                "LOAD_CONST" => {
+                    first.get_or_insert(position);
+                    result.used_constants.insert(index);
+                }
+                "KW_NAMES" | "RETURN_CONST" => {
+                    result.used_constants.insert(index);
+                }
+                _ => {}
+            }
+        }
+        if version >= (3, 14) {
+            result.recover_folds(code, &first_loads);
+        }
+        result
+    }
+
+    fn recover_folds(&mut self, code: &PythonCodeObject, first_loads: &[Option<usize>]) {
+        let mut latest = None;
+        let prior_loads: Vec<_> = code
+            .constants
+            .iter()
+            .zip(first_loads)
+            .map(|(value, position)| {
+                let prior = latest;
+                if !value.as_ref().is_some_and(is_generated) {
+                    latest = latest.max(*position);
+                }
+                prior
+            })
+            .collect();
+        let mut earliest = None;
+        let mut delayed_true = BTreeSet::new();
+        for (index, (value, position)) in code.constants.iter().zip(first_loads).enumerate().rev() {
+            if matches!(value, Some(Value::Bool(true)))
+                && position
+                    .zip(earliest)
+                    .is_some_and(|(here, later)| later < here)
+            {
+                delayed_true.insert(index);
+            }
+            if let Some(position) = position {
+                earliest =
+                    Some(earliest.map_or(*position, |previous: usize| previous.min(*position)));
+            }
+        }
+        let mut operand = code
+            .constants
+            .first()
+            .and_then(Option::as_ref)
+            .filter(|_| !self.used_constants.contains(&0));
+        let mut literal_slots = None;
+        for (position, instruction) in code.instructions.iter().enumerate() {
+            if instruction.op_code != Op::LOAD_CONST
+                || instruction.op_name == "LOAD_COMMON_CONSTANT"
+            {
+                continue;
+            }
+            let Some(value) = instruction.arg_val.as_ref() else {
+                continue;
+            };
+            if let Value::FrozenSet(set) = value {
+                let slots = literal_slots.get_or_insert_with(|| {
+                    let mut slots = BTreeMap::new();
+                    for (slot, value) in code.constants.iter().enumerate() {
+                        if let Some(key) = ConstantKey::for_literal(value.as_ref()) {
+                            slots.entry(key).or_insert(slot);
+                        }
+                    }
+                    slots
+                });
+                if self.order_set_members(position, set, slots) {
+                    self.used_constants.insert(0);
+                    operand = None;
+                }
+                continue;
+            }
+            let delayed = instruction
+                .op_arg
+                .filter(|_| instruction.op_name == "LOAD_CONST")
+                .and_then(|arg| usize::try_from(arg).ok())
+                .and_then(|index| prior_loads.get(index).copied().flatten())
+                .is_some_and(|prior| prior > position);
+            if let Some(folded) = operand
+                .and_then(|operand| fold_with_operand(operand, value))
+                .filter(|folded| !delayed || is_delayed_fold(folded))
+            {
+                self.folded_constants.insert(position, folded);
+                self.used_constants.insert(0);
+                operand = None;
+            } else if delayed {
+                if let Some(folded) = delayed_fold(value) {
+                    self.folded_constants.insert(position, folded);
+                }
+            } else if integer(value) == Some(2) && delayed_true.pop_first().is_some() {
+                self.folded_constants
+                    .insert(position, fold(Value::Bool(true), "+", Value::Bool(true)));
+            }
+        }
+    }
+
+    fn order_set_members(
+        &mut self,
+        position: usize,
+        set: &FrozenSetValue,
+        slots: &BTreeMap<ConstantKey<'_>, usize>,
+    ) -> bool {
+        // 3.14+ records the source literals before folding the set. Retained
+        // literals (including slot zero) can anchor the original member order.
+        let mut members: Vec<_> = set
+            .items
+            .iter()
+            .map(|item| {
+                let mut leading_value = item.as_ref();
+                while let Some(Value::Tuple(items)) = leading_value {
+                    let Some(first) = items.first() else { break };
+                    leading_value = first.as_ref();
+                }
+                let slot = ConstantKey::for_literal(leading_value)
+                    .and_then(|key| slots.get(&key).copied())
+                    .unwrap_or(usize::MAX);
+                (slot, item)
+            })
+            .collect();
+        let has_first_literal = members.iter().any(|(slot, _)| *slot == 0);
+        if !members.is_sorted_by_key(|(slot, _)| *slot) {
+            members.sort_by_key(|(slot, _)| *slot);
+            let items = members.into_iter().map(|(_, item)| item.clone()).collect();
+            self.folded_constants.insert(
+                position,
+                constant(Some(Value::FrozenSet(FrozenSetValue { items }))),
+            );
+        }
+        has_first_literal
+    }
+
+    pub(super) fn folded_constant(&self, position: usize) -> Option<Expr> {
+        self.folded_constants.get(&position).cloned()
+    }
+}
+
+impl StructuralDecompiler<'_> {
+    pub(super) fn plan_dead_branches(&self) -> BTreeMap<usize, Stmt> {
+        let mut first_uses = BTreeMap::new();
+        let mut sites = Vec::new();
+        for (index, ins) in self.instrs.iter().enumerate() {
+            if let Some(name) = name_operand(ins) {
+                first_uses.entry(name).or_insert(index);
+            }
+            if ins.starts_line.is_some()
+                && (self.version < (3, 10)
+                    || ins.op_code == Op::NOP
+                    || self
+                        .constant_return_end(index, self.instrs.len())
+                        .is_some_and(|end| self.is_implicit_none_return(index..end)))
+            {
+                sites.push(index);
+            }
+        }
+        let mut branches = BTreeMap::<_, DeadBranch>::new();
+        // Missing names have to appear between their neighbors' first uses. Tie
+        // each synthetic suite to an instruction so nested ranges can restore it.
+        let mut first_name = 0;
+        let mut earliest = 0;
+        let uses = self
+            .code
+            .names
+            .iter()
+            .map(|name| first_uses.get(name.as_str()).copied())
+            .chain(std::iter::once(Some(self.instrs.len())));
+        for (i, next) in uses.enumerate() {
+            let Some(next) = next else { continue };
+            if let Some(names) = self.code.names.get(first_name..i).filter(|names| {
+                !names.is_empty() && names.iter().all(|name| valid_identifier(name))
+            }) {
+                if let Some(index) = dead_branch_site(&sites, earliest, next) {
+                    branches
+                        .entry(index)
+                        .or_default()
+                        .names
+                        .extend_from_slice(names);
+                }
+            }
+            first_name = i + 1;
+            earliest = earliest.max(next.saturating_add(1));
+        }
+        if matches!(self.version, (3, 10 | 11)) {
+            self.restore_dead_branch_literals(&sites, &mut branches);
+        }
+        branches
+            .into_iter()
+            .map(|(index, branch)| (index, branch.statement()))
+            .collect()
+    }
+
+    fn restore_dead_branch_literals(
+        &self,
+        sites: &[usize],
+        branches: &mut BTreeMap<usize, DeadBranch>,
+    ) {
+        // 3.10 and 3.11 keep discarded literals in their compile-time order. A
+        // single False slot can be shared by unrelated suites and by live code.
+        let constants = &self.code.constants;
+        let Some(guard) = constants
+            .iter()
+            .position(|value| matches!(value, Some(Value::Bool(false))))
+        else {
+            return;
+        };
+        let mut first_uses = vec![None; constants.len()];
+        for (index, ins) in self.instrs.iter().enumerate() {
+            if !matches!(
+                ins.op_name.as_str(),
+                "LOAD_CONST" | "RETURN_CONST" | "KW_NAMES"
+            ) {
+                continue;
+            }
+            let Some(slot) = ins.op_arg.and_then(|arg| usize::try_from(arg).ok()) else {
+                continue;
+            };
+            if let Some(first) = first_uses.get_mut(slot) {
+                first.get_or_insert(index);
+            }
+        }
+        let mut earliest = 0;
+        let mut start = 0;
+        for (slot, next) in first_uses
+            .into_iter()
+            .chain([Some(self.instrs.len())])
+            .enumerate()
+        {
+            let Some(next) = next else { continue };
+            if let Some(values) = constants.get(start.max(guard)..slot).filter(|values| {
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| value.as_ref().is_some_and(preservable))
+            }) {
+                if let Some(index) = dead_branch_site(sites, earliest, next) {
+                    let branch = branches.entry(index).or_default();
+                    branch.literals.extend(
+                        values
+                            .iter()
+                            .filter(|value| !matches!(value, Some(Value::Bool(false))))
+                            .cloned(),
+                    );
+                }
+            }
+            start = slot + 1;
+            // A function's slot zero can contain None loaded at its implicit return.
+            if constants.get(slot).is_some_and(Option::is_some) {
+                earliest = earliest.max(next + 1);
+            }
+        }
+    }
+
+    pub(super) fn discarded_finally_literal(&self) -> DecodeResult<Option<Expr>> {
+        if self.code.name == "<module>" || !(self.version == (3, 9) || self.version >= (3, 14)) {
+            return Ok(None);
+        }
+        // These compilers can retain an unreferenced literal when a finally exit
+        // removes the return that would have loaded it. Only use an unambiguous literal.
+        let mut candidate = None;
+        for (index, value) in self.code.constants.iter().enumerate() {
+            let Some(value) = value.as_ref().filter(|value| preservable(value)) else {
+                continue;
+            };
+            if self.compiler_artifacts.used_constants.contains(&index) {
+                continue;
+            }
+            let mut loaded = false;
+            for ins in self
+                .instrs
+                .iter()
+                .filter(|ins| ins.op_name == "LOAD_SMALL_INT")
+            {
+                if BytecodeComparer::values_equal(Some(value), ins.arg_val.as_ref(), 0)? {
+                    loaded = true;
+                    break;
+                }
+            }
+            if !loaded && candidate.replace(value).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(candidate.cloned().map(|value| constant(Some(value))))
+    }
+
+    pub(super) fn synthesize_dead_else(
+        &self,
+        body: &[Stmt],
+        handlers: &[ExceptClause],
+    ) -> Vec<Stmt> {
+        let var_index = |handler: &ExceptClause| {
+            let name = handler
+                .variable_name
+                .as_deref()
+                .filter(|name| !name.is_empty())?;
+            self.code.var_names.iter().position(|var| var == name)
+        };
+        if matches!(
+            body.last(),
+            Some(Stmt::RaiseStmt { .. } | Stmt::ReturnStmt { .. })
+        ) {
+            if let Some(first_handler_var) = handlers.iter().filter_map(var_index).min() {
+                let mut assigned = BTreeSet::new();
+                for handler in handlers {
+                    collect_assigned_names(&handler.body, &mut assigned, false, 0);
+                }
+                let assignments: Vec<_> = self
+                    .code
+                    .var_names
+                    .iter()
+                    .take(first_handler_var)
+                    .filter(|var| assigned.contains(var.as_str()))
+                    .map(|var| dead_assignment(var))
+                    .collect();
+                if !assignments.is_empty() {
+                    return assignments;
+                }
+            }
+        } else if !matches!(body.last(), Some(Stmt::BreakStmt | Stmt::ContinueStmt)) {
+            return vec![];
+        }
+        for handler in handlers {
+            let Some(index) = var_index(handler) else {
+                continue;
+            };
+            let mut assigned = BTreeSet::new();
+            collect_assigned_names(&handler.body, &mut assigned, true, 0);
+            if let Some(var) = self
+                .code
+                .var_names
+                .iter()
+                .take(index)
+                .find(|var| assigned.contains(var.as_str()))
+            {
+                return vec![dead_assignment(var)];
+            }
+        }
+        vec![]
+    }
+
+    pub(super) fn append_unused_name_references(&self, statements: &mut Vec<Stmt>) {
+        if !always_terminates(statements, 0) {
+            return;
+        }
+        let used: BTreeSet<_> = self
+            .instrs
+            .iter()
+            .filter_map(|ins| match ins.arg_val.as_ref() {
+                Some(Value::String(value)) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        statements.extend(
+            self.code
+                .names
+                .iter()
+                .filter(|name| !name.is_empty() && !used.contains(name.as_str()))
+                .map(|value| expression_statement(name(value))),
+        );
+    }
+
+    pub(super) fn preserve_unreachable_else(&self, statements: &mut [Stmt]) {
+        let mut unused_constants =
+            self.code
+                .constants
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    value.as_ref().filter(|value| {
+                        !self.compiler_artifacts.used_constants.contains(&index)
+                            && preservable(value)
+                    })
+                });
+        let used = self.used_names();
+        let unused_names: Vec<_> = self
+            .code
+            .names
+            .iter()
+            .filter(|name| !used.contains(name.as_str()) && valid_identifier(name))
+            .collect();
+        let callee = unused_names.first().copied().or_else(|| {
+            self.code
+                .names
+                .iter()
+                .chain(&self.code.var_names)
+                .find(|name| valid_identifier(name))
+        });
+        if let Some(callee) = callee {
+            preserve_else(
+                statements,
+                &unused_names,
+                &mut unused_constants,
+                callee,
+                matches!(self.version, (3, 10 | 11)),
+                0,
+            );
+        }
+    }
+
+    fn used_names(&self) -> BTreeSet<&str> {
+        self.instrs
+            .iter()
+            .flat_map(|instruction| {
+                let value = match instruction.arg_val.as_ref() {
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    _ => None,
+                };
+                [value, instruction.arg_repr.as_deref()]
+                    .into_iter()
+                    .flatten()
+            })
+            .map(|value| strip_null(value).0)
+            .collect()
+    }
+}
+
+fn dead_branch_site(sites: &[usize], earliest: usize, latest: usize) -> Option<usize> {
+    let index = sites.partition_point(|&index| index < earliest);
+    sites.get(index).copied().filter(|&index| index <= latest)
+}
+
+fn name_operand(instruction: &PythonInstruction) -> Option<&str> {
+    if !matches!(
+        instruction.op_code,
+        Op::LOAD_NAME
+            | Op::STORE_NAME
+            | Op::DELETE_NAME
+            | Op::LOAD_GLOBAL
+            | Op::STORE_GLOBAL
+            | Op::DELETE_GLOBAL
+            | Op::LOAD_ATTR
+            | Op::STORE_ATTR
+            | Op::DELETE_ATTR
+            | Op::LOAD_SUPER_ATTR
+            | Op::LOAD_FROM_DICT_OR_GLOBALS
+            | Op::IMPORT_NAME
+            | Op::IMPORT_FROM
+    ) {
+        return None;
+    }
+    let operand = match instruction.arg_val.as_ref() {
+        Some(Value::String(value)) => value,
+        _ => instruction.arg_repr.as_ref()?,
+    };
+    let name = strip_null(operand).0;
+    Some(name.strip_suffix(" + eager").unwrap_or(name))
+}
+
+fn dead_assignment(target: &str) -> Stmt {
+    Stmt::AssignStmt {
+        targets: vec![name(target)],
+        value: Box::new(constant(None)),
+    }
+}
+
+fn collect_assigned_names<'a>(
+    statements: &'a [Stmt],
+    names: &mut BTreeSet<&'a str>,
+    simple: bool,
+    depth: usize,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let visit =
+        |body, names: &mut BTreeSet<_>| collect_assigned_names(body, names, simple, depth + 1);
+    let target =
+        |expr, names: &mut BTreeSet<_>| collect_target_names(expr, names, simple, depth + 1);
+    for statement in statements {
+        match statement {
+            Stmt::AssignStmt { targets, .. } => {
+                for expr in targets {
+                    target(expr, names);
+                }
+            }
+            Stmt::AugAssignStmt { target: expr, .. } => target(expr, names),
+            Stmt::ForStmt {
+                target: expr,
+                body,
+                else_body,
+                ..
+            } => {
+                target(expr, names);
+                if !simple {
+                    visit(body, names);
+                    visit(else_body, names);
+                }
+            }
+            Stmt::WhileStmt {
+                body, else_body, ..
+            }
+            | Stmt::IfStmt {
+                then_body: body,
+                else_body,
+                ..
+            } => {
+                visit(body, names);
+                visit(else_body, names);
+            }
+            Stmt::TryStmt {
+                body,
+                handlers,
+                else_body,
+                finally_body,
+            } => {
+                visit(body, names);
+                for handler in handlers {
+                    visit(&handler.body, names);
+                }
+                visit(else_body, names);
+                if let Some(body) = finally_body {
+                    visit(body, names);
+                }
+            }
+            Stmt::WithStmt { items, body, .. } => {
+                if !simple {
+                    for expr in items.iter().filter_map(|item| item.optional_vars.as_ref()) {
+                        target(expr, names);
+                    }
+                }
+                visit(body, names);
+            }
+            Stmt::MatchStmt { cases, .. } if !simple => {
+                for case in cases {
+                    visit(&case.body, names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_target_names<'a>(
+    expr: &'a Expr,
+    names: &mut BTreeSet<&'a str>,
+    simple: bool,
+    depth: usize,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    match expr {
+        Expr::NameExpr { name } if !name.is_empty() => {
+            names.insert(name);
+        }
+        Expr::TupleExpr { elements } | Expr::ListExpr { elements } if !simple => {
+            for expr in elements {
+                collect_target_names(expr, names, simple, depth + 1);
+            }
+        }
+        Expr::StarredExpr { value } if !simple => {
+            collect_target_names(value, names, simple, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn preserve_else<'a>(
+    statements: &mut [Stmt],
+    names: &[&String],
+    constants: &mut impl Iterator<Item = &'a Value>,
+    callee: &str,
+    is_310_or_311: bool,
+    depth: usize,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    for stmt in statements {
+        let mut visit = |body: &mut [Stmt]| {
+            preserve_else(body, names, constants, callee, is_310_or_311, depth + 1);
+        };
+        match stmt {
+            Stmt::TryStmt {
+                body,
+                handlers,
+                else_body,
+                finally_body,
+            } => {
+                for handler in handlers.iter_mut() {
+                    visit(&mut handler.body);
+                }
+                visit(else_body);
+                if let Some(finally_body) = finally_body {
+                    visit(finally_body);
+                    let star = handlers.iter().any(|handler| handler.is_star);
+                    if (star || is_310_or_311)
+                        && else_body.is_empty()
+                        && !handlers.is_empty()
+                        && matches!(
+                            body.last(),
+                            Some(
+                                Stmt::RaiseStmt { .. }
+                                    | Stmt::ReturnStmt { .. }
+                                    | Stmt::BreakStmt
+                                    | Stmt::ContinueStmt
+                            )
+                        )
+                    {
+                        if star {
+                            else_body.extend(
+                                names
+                                    .iter()
+                                    .map(|value| expression_statement(name(value.as_str()))),
+                            );
+                        }
+                        if has_call_with_constant(finally_body, 0) {
+                            if let Some(value) = constants.next() {
+                                else_body.push(expression_statement(call(
+                                    name(callee),
+                                    vec![constant(Some(value.clone()))],
+                                    vec![],
+                                )));
+                            }
+                        }
+                    }
+                }
+                preserve_else(body, names, constants, callee, is_310_or_311, depth + 1);
+            }
+            Stmt::WithStmt { body, .. } => visit(body),
+            Stmt::ForStmt {
+                body, else_body, ..
+            }
+            | Stmt::WhileStmt {
+                body, else_body, ..
+            }
+            | Stmt::IfStmt {
+                then_body: body,
+                else_body,
+                ..
+            } => {
+                visit(body);
+                visit(else_body);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn always_terminates(statements: &[Stmt], depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    match statements.last() {
+        Some(Stmt::ReturnStmt { .. } | Stmt::RaiseStmt { .. }) => true,
+        Some(Stmt::TryStmt {
+            finally_body: Some(body),
+            ..
+        }) => always_terminates(body, depth + 1),
+        Some(Stmt::IfStmt {
+            then_body,
+            else_body,
+            ..
+        }) => always_terminates(then_body, depth + 1) && always_terminates(else_body, depth + 1),
+        _ => false,
+    }
+}
+
+fn has_call_with_constant(stmts: &[Stmt], depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let nested = |stmts: &[Stmt]| has_call_with_constant(stmts, depth + 1);
+    let expr = |expr: &Expr| call_with_constant(expr, depth + 1);
+    stmts.iter().any(|statement| match statement {
+        Stmt::ExprStmt { expression } => expr(expression),
+        Stmt::AssignStmt { targets, value } => expr(value) || targets.iter().any(expr),
+        Stmt::AugAssignStmt { target, value, .. } => expr(value) || expr(target),
+        Stmt::ReturnStmt { value, .. } => value.as_deref().is_some_and(expr),
+        Stmt::IfStmt {
+            then_body,
+            else_body,
+            ..
+        }
+        | Stmt::ForStmt {
+            body: then_body,
+            else_body,
+            ..
+        }
+        | Stmt::WhileStmt {
+            body: then_body,
+            else_body,
+            ..
+        } => nested(then_body) || nested(else_body),
+        Stmt::WithStmt { items, body, .. } => {
+            nested(body) || items.iter().any(|item| expr(&item.context_expr))
+        }
+        Stmt::TryStmt {
+            body,
+            handlers,
+            else_body,
+            finally_body,
+        } => {
+            nested(body)
+                || nested(else_body)
+                || handlers.iter().any(|handler| nested(&handler.body))
+                || finally_body.as_deref().is_some_and(nested)
+        }
+        _ => false,
+    })
+}
+
+fn call_with_constant(expr: &Expr, depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let nested = |expr: &Expr| call_with_constant(expr, depth + 1);
+    let is_constant = |expr: &Expr| matches!(expr, Expr::ConstantExpr { .. });
+    match expr {
+        Expr::CallExpr {
+            function,
+            arguments,
+            keyword_arguments,
+            ..
+        } => {
+            arguments.iter().any(is_constant)
+                || keyword_arguments
+                    .iter()
+                    .any(|(_, value)| is_constant(value))
+                || nested(function)
+                || arguments.iter().any(nested)
+        }
+        Expr::BinaryExpr { left, right, .. }
+        | Expr::SubscriptExpr {
+            target: left,
+            index: right,
+        } => nested(left) || nested(right),
+        Expr::UnaryExpr { operand, .. }
+        | Expr::AttributeExpr {
+            target: operand, ..
+        } => nested(operand),
+        Expr::TupleExpr { elements } | Expr::ListExpr { elements } => elements.iter().any(nested),
+        Expr::DictExpr { entries } => entries
+            .iter()
+            .any(|(key, value)| key.as_ref().is_some_and(nested) || nested(value)),
+        _ => false,
+    }
+}
+
+fn expression_statement(expression: Expr) -> Stmt {
+    Stmt::ExprStmt {
+        expression: Box::new(expression),
+    }
+}
+
+fn is_generated(value: &Value) -> bool {
+    match value {
+        Value::Slice(_) | Value::Code(_) => true,
+        Value::Tuple(values) | Value::Set(values) => values
+            .iter()
+            .any(|value| matches!(value, Some(Value::Slice(_)))),
+        _ => false,
+    }
+}
+
+fn preservable(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::String(_)
+            | Value::SurrogateString(_)
+            | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::Long(_)
+            | Value::BigInteger(_)
+            | Value::Float(_)
+            | Value::Complex { .. }
+    )
+}
+
+fn valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    !name.starts_with(PLACEHOLDER)
+        && chars
+            .next()
+            .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|character| character == '_' || character.is_alphanumeric())
+        && !matches!(
+            name,
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        )
+}
+
+fn integer(value: &Value) -> Option<i128> {
+    match value {
+        Value::Integer(value) => Some(i128::from(*value)),
+        Value::Long(value) => Some(i128::from(*value)),
+        Value::BigInteger(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+fn integer_value(value: i128) -> Value {
+    i64::try_from(value).map_or_else(|_| Value::BigInteger(value.to_string()), Value::Long)
+}
+
+fn fold(a: Value, op: &str, b: Value) -> Expr {
+    binary(constant(Some(a)), op, constant(Some(b)))
+}
+
+fn power_exponent(value: u128, base: u128) -> Option<u32> {
+    if value <= 1 || base < 2 {
+        return None;
+    }
+    let mut power = base;
+    // CPython's integer power folder bounds the estimated result by its bit width.
+    for exponent in 2..=128 / bit_length(base) {
+        power = power.checked_mul(base)?;
+        if power >= value {
+            return (power == value).then_some(exponent);
+        }
+    }
+    None
+}
+
+fn bit_length(value: u128) -> u32 {
+    u128::BITS - value.leading_zeros()
+}
+
+fn positive_integer(value: &Value) -> Option<u128> {
+    match value {
+        Value::BigInteger(text) => text.parse().ok(),
+        _ => u128::try_from(integer(value)?).ok(),
+    }
+}
+
+fn integer_fold(operand: &Value, value: &Value) -> Option<Expr> {
+    if let Some(target) = positive_integer(value) {
+        if integer(operand) == Some(1) && target.is_power_of_two() {
+            return Some(fold(
+                operand.clone(),
+                "<<",
+                Value::Long(i64::from(target.trailing_zeros())),
+            ));
+        }
+        if let Some(exponent) =
+            positive_integer(operand).and_then(|base| power_exponent(target, base))
+        {
+            return Some(fold(
+                operand.clone(),
+                "**",
+                Value::Long(i64::from(exponent)),
+            ));
+        }
+    }
+    if let Some((base, target)) = integer(operand).zip(integer(value)) {
+        if let Some(divisor) = target.checked_div(base).filter(|divisor| {
+            target.checked_rem(base) == Some(0)
+                && bit_length(base.unsigned_abs()) + bit_length(divisor.unsigned_abs()) <= 128
+        }) {
+            return Some(fold(operand.clone(), "*", integer_value(divisor)));
+        }
+    }
+    Some(fold(
+        operand.clone(),
+        "+",
+        integer_difference(value, operand)?,
+    ))
+}
+
+fn integer_decimal(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::Integer(value) => Some(Cow::Owned(value.to_string())),
+        Value::Long(value) => Some(Cow::Owned(value.to_string())),
+        Value::BigInteger(value) => Some(Cow::Borrowed(value)),
+        _ => None,
+    }
+}
+
+fn integer_difference(left: &Value, right: &Value) -> Option<Value> {
+    if let Some(difference) = integer(left)
+        .zip(integer(right))
+        .and_then(|(left, right)| left.checked_sub(right))
+    {
+        return Some(integer_value(difference));
+    }
+    let left = integer_decimal(left)?;
+    let right = integer_decimal(right)?;
+    let (mut left, mut left_negative) = decimal_magnitude(&left)?;
+    let (mut right, right_negative) = decimal_magnitude(&right)?;
+    let add = left_negative != right_negative;
+    if left
+        .len()
+        .cmp(&right.len())
+        .then_with(|| left.cmp(right))
+        .is_lt()
+    {
+        std::mem::swap(&mut left, &mut right);
+        left_negative ^= !add;
+    }
+    let mut digits = Vec::with_capacity(left.len());
+    let mut carry = 0;
+    let mut right = right.bytes().rev();
+    for digit in left.bytes().rev() {
+        let x = i32::from(digit - b'0');
+        let y = i32::from(right.next().map_or(0, |digit| digit - b'0'));
+        let sum = x + if add { y } else { -y } + carry;
+        carry = sum.div_euclid(10);
+        digits.push(char::from_digit(
+            u32::try_from(sum.rem_euclid(10)).ok()?,
+            10,
+        )?);
+    }
+    if carry == 1 {
+        digits.push('1');
+    }
+    while digits.last() == Some(&'0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        return Some(Value::Long(0));
+    }
+    if left_negative {
+        digits.push('-');
+    }
+    let decimal: String = digits.into_iter().rev().collect();
+    Some(
+        decimal
+            .parse()
+            .map_or_else(|_| Value::BigInteger(decimal), Value::Long),
+    )
+}
+
+fn decimal_magnitude(decimal: &str) -> Option<(&str, bool)> {
+    let negative = decimal.starts_with('-');
+    let digits = decimal.strip_prefix('-').unwrap_or(decimal);
+    (!digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit()))
+        .then_some((digits.trim_start_matches('0'), negative))
+}
+
+fn fold_with_operand(operand: &Value, value: &Value) -> Option<Expr> {
+    match (operand, value) {
+        (Value::String(operand), Value::String(value))
+            if !operand.is_empty() && value.len() > operand.len() =>
+        {
+            let chunks = value.as_bytes().chunks(operand.len());
+            let count = i64::try_from(chunks.len()).ok()?;
+            chunks
+                .clone()
+                .all(|chunk| chunk == operand.as_bytes())
+                .then(|| fold(Value::String(operand.clone()), "*", Value::Long(count)))
+        }
+        (Value::Bool(true), _) if integer(value) == Some(2) => {
+            Some(fold(operand.clone(), "+", operand.clone()))
+        }
+        (
+            Value::Bool(true),
+            Value::Integer(_)
+            | Value::Long(_)
+            | Value::BigInteger(_)
+            | Value::Float(_)
+            | Value::Complex { .. },
+        )
+        | (Value::Bool(false), _)
+            if matches!(operand, Value::Bool(true)) || integer(value) == Some(0) =>
+        {
+            Some(fold(operand.clone(), "*", value.clone()))
+        }
+        (_, Value::Float(target)) => {
+            let numeric = match operand {
+                Value::Float(value) => *value,
+                Value::Integer(value) => f64::from(*value),
+                Value::Long(_) | Value::BigInteger(_) => operand.to_string().parse().ok()?,
+                _ => return None,
+            };
+            float_fold(operand, numeric, *target)
+        }
+        (_, Value::Complex { real, imag }) => complex_fold(operand, *real, *imag),
+        _ => integer_fold(operand, value),
+    }
+}
+
+fn float_fold(operand: &Value, source: f64, target: f64) -> Option<Expr> {
+    if source.is_finite() && target.is_finite() && source != 0.0 {
+        let scaled = target / source;
+        if (source * scaled).to_bits() == target.to_bits() {
+            return Some(fold(operand.clone(), "*", Value::Float(scaled)));
+        }
+        return Some(binary(
+            fold(operand.clone(), "/", Value::Float(source)),
+            "*",
+            constant(Some(Value::Float(target))),
+        ));
+    }
+    let delta = target - source;
+    if delta.is_finite() && (source + delta).to_bits() == target.to_bits() {
+        return Some(fold(operand.clone(), "+", Value::Float(delta)));
+    }
+    let reverse = source - target;
+    (reverse.is_finite() && (source - reverse).to_bits() == target.to_bits())
+        .then(|| fold(operand.clone(), "-", Value::Float(reverse)))
+}
+
+fn complex_fold(operand: &Value, real: f64, imag: f64) -> Option<Expr> {
+    let (ar, ai) = match operand {
+        Value::Complex { real, imag } => (*real, *imag),
+        Value::Integer(_) | Value::Long(_) | Value::BigInteger(_) => {
+            (operand.to_string().parse().ok()?, 0.0)
+        }
+        _ => return None,
+    };
+    let denominator = ar * ar + ai * ai;
+    if denominator.is_finite() && denominator > 0.0 {
+        let br = (real * ar + imag * ai) / denominator;
+        let bi = (imag * ar - real * ai) / denominator;
+        if (ar * br - ai * bi).to_bits() == real.to_bits()
+            && (ar * bi + ai * br).to_bits() == imag.to_bits()
+        {
+            return Some(fold(
+                operand.clone(),
+                "*",
+                Value::Complex { real: br, imag: bi },
+            ));
+        }
+    }
+    let br = real - ar;
+    let bi = imag - ai;
+    if (ar + br).to_bits() == real.to_bits() && (ai + bi).to_bits() == imag.to_bits() {
+        return Some(fold(
+            operand.clone(),
+            "+",
+            Value::Complex { real: br, imag: bi },
+        ));
+    }
+    let br = ar - real;
+    let bi = ai - imag;
+    ((ar - br).to_bits() == real.to_bits() && (ai - bi).to_bits() == imag.to_bits())
+        .then(|| fold(operand.clone(), "-", Value::Complex { real: br, imag: bi }))
+}
+
+fn is_delayed_fold(expr: &Expr) -> bool {
+    let Expr::BinaryExpr { left, op, right } = expr else {
+        return false;
+    };
+    match op.as_str() {
+        "<<" | "**" => true,
+        "+" | "-" => !numeric_eq(left, 0) && !numeric_eq(right, 0),
+        "*" => [left, right]
+            .iter()
+            .all(|operand| !numeric_eq(operand, 0) && !numeric_eq(operand, 1)),
+        "/" => !numeric_eq(right, 0) && !numeric_eq(right, 1),
+        _ => false,
+    }
+}
+
+fn numeric_eq(expression: &Expr, expected: i32) -> bool {
+    let Expr::ConstantExpr { value: Some(value) } = expression else {
+        return false;
+    };
+    let near = |value: f64| (value - f64::from(expected)) == 0.0;
+    match value {
+        Value::Float(value) => near(*value),
+        Value::Complex { real, imag } => near(*real) && *imag == 0.0,
+        _ => integer(value) == Some(i128::from(expected)),
+    }
+}
+
+fn delayed_fold(value: &Value) -> Option<Expr> {
+    const FACTORS: [f64; 10] = [3.0, 2.0, 4.0, 0.5, 5.0, 7.0, 10.0, 0.25, 1.5, 2.5];
+
+    if matches!(
+        value,
+        Value::Integer(_) | Value::Long(_) | Value::BigInteger(_)
+    ) {
+        if integer(value).is_some_and(|value| value.unsigned_abs() < 1_000_000_000) {
+            return None;
+        }
+        if let Some(target) = positive_integer(value) {
+            if target.is_power_of_two() {
+                return integer_fold(&Value::Integer(1), value);
+            }
+            for base in (2..=10).rev() {
+                if let Some(exponent) = power_exponent(target, base) {
+                    return Some(fold(
+                        Value::Long(i64::try_from(base).ok()?),
+                        "**",
+                        Value::Long(i64::from(exponent)),
+                    ));
+                }
+            }
+        }
+        return Some(fold(
+            Value::Integer(1),
+            "+",
+            integer_difference(value, &Value::Integer(1))?,
+        ));
+    }
+    let Value::Float(value) = value else {
+        return None;
+    };
+    if !value.is_finite() {
+        return None;
+    }
+    for factor in FACTORS {
+        let dividend = value * factor;
+        if dividend.is_finite() && (dividend / factor).to_bits() == value.to_bits() {
+            return Some(fold(Value::Float(dividend), "/", Value::Float(factor)));
+        }
+    }
+    for factor in FACTORS {
+        let other = value / factor;
+        if other.is_finite()
+            && (other - 1.0) != 0.0
+            && (factor * other).to_bits() == value.to_bits()
+        {
+            return Some(fold(Value::Float(factor), "*", Value::Float(other)));
+        }
+    }
+    for addend in FACTORS {
+        let other = value - addend;
+        if other.is_finite() && other != 0.0 && (addend + other).to_bits() == value.to_bits() {
+            return Some(fold(Value::Float(addend), "+", Value::Float(other)));
+        }
+    }
+    None
+}

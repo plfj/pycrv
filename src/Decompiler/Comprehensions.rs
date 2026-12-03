@@ -1,0 +1,576 @@
+//! Reconstruction of inlined and nested-code comprehensions.
+
+use std::ops::Range;
+
+use super::control_structures::{branch_test, combine_bool};
+use super::instruction_execution::call;
+use super::structural_decompiler::{
+    DecodeResult, MAX_DEPTH, Recognition, StructuralDecompiler, fail, is_store, name, operand_text,
+};
+use super::symbolic_stack::SymbolicStack;
+use crate::ast::ast_nodes::{ComprehensionClause, ExprNode as Expr};
+use crate::model::op_codes::OpCodes as Op;
+use crate::model::python_code_object::PythonValue as Value;
+use crate::verification::bytecode_comparer::BytecodeComparer;
+
+struct ComprehensionParts {
+    clauses: Vec<ComprehensionClause>,
+    element: Box<Expr>,
+    key: Option<Box<Expr>>,
+}
+
+impl StructuralDecompiler<'_> {
+    /// Decompiles a generator expression, substituting its outer iterator.
+    pub fn decompile_gen_expr(&mut self, outer_iter: Expr) -> DecodeResult<Expr> {
+        let ComprehensionParts {
+            element, clauses, ..
+        } = self.legacy_comprehension_parts(outer_iter)?;
+        Ok(Expr::GeneratorExpr { element, clauses })
+    }
+
+    /// Decompiles a comprehension represented by a separate code object.
+    pub fn decompile_legacy_comprehension(&mut self, outer_iter: Expr) -> DecodeResult<Expr> {
+        let parts = self.legacy_comprehension_parts(outer_iter)?;
+        let kind = match self.code.name.as_str() {
+            "<listcomp>" => Op::BUILD_LIST,
+            "<setcomp>" => Op::BUILD_SET,
+            "<dictcomp>" => Op::BUILD_MAP,
+            _ => Op::YIELD_VALUE,
+        };
+        parts.into_expression(kind, &self.code.name)
+    }
+
+    fn legacy_comprehension_parts(&mut self, outer_iter: Expr) -> DecodeResult<ComprehensionParts> {
+        self.code.validate_control_flow()?;
+        let header = self
+            .instrs
+            .iter()
+            .position(|ins| matches!(ins.op_code, Op::FOR_ITER | Op::GET_ANEXT))
+            .ok_or_else(|| {
+                fail(format!(
+                    "comprehension '{}' has no iterator",
+                    self.code.name
+                ))
+            })?;
+        let end = self.comprehension_end(header, self.instrs.len())?;
+        self.comprehension_parts(header, end, outer_iter)
+    }
+
+    pub(super) fn try_inlined_comprehension(
+        &mut self,
+        index: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+    ) -> Recognition<Expr> {
+        if stack.count() == 0
+            || !matches!(
+                self.op(index),
+                Some(Op::LOAD_FAST_AND_CLEAR | Op::MAKE_CELL)
+            )
+        {
+            return Ok(None);
+        }
+        let mut position = index;
+        let mut clear_vars = Vec::new();
+        while position < end
+            && matches!(
+                self.op(position),
+                Some(Op::LOAD_FAST_AND_CLEAR | Op::MAKE_CELL)
+            )
+        {
+            if self.op(position) == Some(Op::LOAD_FAST_AND_CLEAR) {
+                clear_vars.push(operand_text(self.instruction(position)?));
+            }
+            position += 1;
+        }
+        if clear_vars.is_empty()
+            || position + 3 >= end
+            || self.op(position) != Some(Op::SWAP)
+            || self.arg(position).and_then(|arg| usize::try_from(arg).ok())
+                != Some(clear_vars.len() + 1)
+            || self.arg(position + 1) != Some(0)
+            || self.op(position + 2) != Some(Op::SWAP)
+            || self.arg(position + 2) != Some(2)
+        {
+            return Ok(None);
+        }
+        let Some(kind @ (Op::BUILD_LIST | Op::BUILD_SET | Op::BUILD_MAP)) = self.op(position + 1)
+        else {
+            return Ok(None);
+        };
+        let mut header = position + 3;
+        if matches!(self.op(header), Some(Op::GET_AITER | Op::GET_ITER)) {
+            header += 1;
+        }
+        if !matches!(self.op(header), Some(Op::FOR_ITER | Op::GET_ANEXT)) {
+            return Ok(None);
+        }
+
+        let exhausted = self.comprehension_end(header, end)?;
+        let mut next = self.skip_ops(exhausted, end, &[Op::END_FOR, Op::END_ASYNC_FOR]);
+        if next == exhausted && self.op(header) == Some(Op::FOR_ITER) {
+            return Err(fail("inlined comprehension does not end with END_FOR"));
+        }
+        if self.op(next) == Some(Op::JUMP_FORWARD) {
+            next = self.resolve_forward_jump(next);
+        }
+        if next > end {
+            return Err(fail("comprehension cleanup is outside its enclosing block"));
+        }
+        let mut restored = 0;
+        while next < end && restored < clear_vars.len() {
+            let op = self.instruction(next)?.op_code;
+            if is_store(op) && clear_vars.contains(&operand_text(self.instruction(next)?)) {
+                restored += 1;
+            } else if !matches!(op, Op::SWAP | Op::EXTENDED_ARG | Op::NOT_TAKEN | Op::NOP) {
+                break;
+            }
+            next += 1;
+        }
+        let expression = self
+            .comprehension_parts(header, exhausted, stack.pop()?)?
+            .into_expression(kind, &self.code.name)?;
+        Ok(Some((expression, next)))
+    }
+
+    fn comprehension_end(&self, header: usize, limit: usize) -> DecodeResult<usize> {
+        let exhausted = if self.op(header) == Some(Op::FOR_ITER) {
+            self.target(header)
+        } else {
+            self.async_iteration_end(header, limit)
+        };
+        exhausted
+            .filter(|&end| end > header && end <= limit)
+            .ok_or_else(|| fail("invalid comprehension loop exit"))
+    }
+
+    fn comprehension_parts(
+        &mut self,
+        header: usize,
+        end: usize,
+        outer_iter: Expr,
+    ) -> DecodeResult<ComprehensionParts> {
+        if self.depth >= MAX_DEPTH {
+            return Err(fail("comprehension nesting exceeds 64 levels"));
+        }
+        self.depth += 1;
+        let result = self.read_comprehension_parts(header, end, outer_iter);
+        self.depth -= 1;
+        result
+    }
+
+    fn read_comprehension_parts(
+        &mut self,
+        mut header: usize,
+        end: usize,
+        outer_iter: Expr,
+    ) -> DecodeResult<ComprehensionParts> {
+        let (mut clause, mut cursor) = self.comprehension_clause(header, end, outer_iter)?;
+        let mut clauses = Vec::new();
+        let mut inner = SymbolicStack::default();
+        let mut statements = Vec::new();
+        while cursor < end {
+            let previous = cursor;
+            let op = self.instruction(cursor)?.op_code;
+            match op {
+                Op::FOR_ITER | Op::GET_ANEXT => {
+                    clauses.push(clause);
+                    header = cursor;
+                    (clause, cursor) = self.comprehension_clause(header, end, inner.pop()?)?;
+                }
+                Op::YIELD_VALUE | Op::LIST_APPEND | Op::SET_ADD | Op::MAP_ADD => {
+                    let element = Box::new(inner.pop()?);
+                    let key = if op == Op::MAP_ADD {
+                        Some(Box::new(inner.pop()?))
+                    } else {
+                        None
+                    };
+                    clauses.push(clause);
+                    return Ok(ComprehensionParts {
+                        clauses,
+                        element,
+                        key,
+                    });
+                }
+                _ => {
+                    let value = if let Some(result) = self.try_walrus(cursor, end, &mut inner)? {
+                        Some(result)
+                    } else if let Some(result) =
+                        self.try_await_or_yield_from(cursor, end, &mut inner)?
+                    {
+                        Some(result)
+                    } else if let Some(result) =
+                        self.try_inlined_comprehension(cursor, end, &mut inner)?
+                    {
+                        Some(result)
+                    } else if let Some(result) = self.try_short_circuit(cursor, end, &mut inner)? {
+                        Some(result)
+                    } else if let Some(result) = self.try_ternary(cursor, end, &mut inner)? {
+                        Some(result)
+                    } else {
+                        self.try_chained_comparison(cursor, end, &mut inner)?
+                    };
+                    if let Some((value, next)) = value {
+                        inner.push_checked(value)?;
+                        cursor = next;
+                    } else if Op::is_conditional_jump(op) {
+                        let (condition, threaded, next) =
+                            self.comprehension_filter(cursor, header, end, &mut inner)?;
+                        clause.filters.push(condition);
+                        clause
+                            .filter_threaded
+                            .get_or_insert_with(Vec::new)
+                            .push(threaded);
+                        cursor = next;
+                    } else {
+                        self.execute_instruction(cursor, &mut inner, &mut statements)?;
+                        if !statements.is_empty() {
+                            return Err(fail("unexpected statement in comprehension"));
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+            if cursor <= previous || cursor > end {
+                return Err(fail("invalid comprehension successor"));
+            }
+        }
+        Err(fail(format!(
+            "comprehension '{}' has no element expression",
+            self.code.name
+        )))
+    }
+
+    fn comprehension_clause(
+        &mut self,
+        header: usize,
+        end: usize,
+        iterator: Expr,
+    ) -> DecodeResult<(ComprehensionClause, usize)> {
+        let is_async = self.op(header) == Some(Op::GET_ANEXT);
+        let binding = if is_async {
+            self.send_completion(header + 1, end)
+                .ok_or_else(|| fail("missing async comprehension iteration target"))?
+        } else {
+            header + 1
+        };
+        let (target, next) = self
+            .parse_target(binding, end, 0)?
+            .ok_or_else(|| fail("unrecognized comprehension target"))?;
+        Ok((
+            ComprehensionClause {
+                target,
+                iterator,
+                filters: Vec::new(),
+                is_async,
+                filter_threaded: Some(Vec::new()),
+            },
+            next,
+        ))
+    }
+
+    fn comprehension_filter(
+        &mut self,
+        index: usize,
+        header: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+    ) -> DecodeResult<(Expr, bool, usize)> {
+        let ins = self.instruction(index)?;
+        let target = self.require_target(ins)?;
+        let back = self.skip_transparent(index + 1, end);
+        if target > back && target < end && self.filter_rejects(back, header, end) {
+            return Ok((branch_test(stack.pop()?, ins.op_code, true), true, target));
+        }
+        if self.filter_rejects(target, header, end) {
+            return Ok((
+                branch_test(stack.pop()?, ins.op_code, false),
+                false,
+                index + 1,
+            ));
+        }
+        if target > index + 1 && target < end {
+            let candidate =
+                (index + 1..target).find(|&i| self.op(i).is_some_and(Op::is_conditional_jump));
+            if let Some(candidate) = candidate {
+                let other_target = self.require_target(self.instruction(candidate)?)?;
+                let following = self.skip_transparent(candidate + 1, end);
+                let positive = if following == target
+                    && self.filter_rejects(other_target, header, end)
+                {
+                    Some(false)
+                } else if other_target == target && self.filter_rejects(following, header, end) {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(positive) = positive {
+                    if let Some(right) = self.evaluate_expression(index + 1..candidate)? {
+                        let left = branch_test(stack.pop()?, ins.op_code, true);
+                        let right =
+                            branch_test(right, self.instruction(candidate)?.op_code, positive);
+                        return Ok((combine_bool("or", left, right), positive, target));
+                    }
+                }
+            }
+        }
+        Err(fail(format!(
+            "unrecognized comprehension branch at offset {}",
+            ins.offset
+        )))
+    }
+
+    fn filter_rejects(&self, index: usize, header: usize, end: usize) -> bool {
+        let index = self.resolve_forward_jump(self.skip_transparent(index, end));
+        index == header
+            || (index + 1 == header && self.op(index) == Some(Op::LEGACY_SETUP_FINALLY))
+            || index >= end
+            || matches!(
+                self.op(index),
+                Some(Op::FOR_ITER | Op::END_FOR | Op::END_ASYNC_FOR)
+            )
+            || (self.op(index).is_some_and(Op::is_relative_backward_jump)
+                && self.target(index).is_some_and(|target| target <= header))
+    }
+
+    pub(super) fn try_genexpr_collection(&mut self, index: usize, end: usize) -> Recognition<Expr> {
+        if index + 4 >= end
+            || !matches!(self.op(index), Some(Op::LOAD_GLOBAL | Op::LOAD_NAME))
+            || !self.is_copy_top(index + 1)
+            || self.instruction(index + 2)?.op_name != "LOAD_COMMON_CONSTANT"
+            || self.op(index + 3) != Some(Op::IS_OP)
+            || self.arg(index + 3) != Some(0)
+            || self.op(index + 4) != Some(Op::POP_JUMP_IF_FALSE)
+        {
+            return Ok(None);
+        }
+        let constructor = operand_text(self.instruction(index)?);
+        let builtin = operand_text(self.instruction(index + 2)?);
+        let builtin = builtin
+            .strip_prefix("<built-in function ")
+            .and_then(|value| value.strip_suffix('>'))
+            .unwrap_or(&builtin);
+        if constructor != builtin
+            || !matches!(
+                constructor.as_str(),
+                "list" | "tuple" | "set" | "all" | "any"
+            )
+        {
+            return Ok(None);
+        }
+        let pop = self.skip_transparent(index + 5, end);
+        if self.op(pop) != Some(Op::POP_TOP) {
+            return Ok(None);
+        }
+        let fallback = self.require_target(self.instruction(index + 4)?)?;
+        let start = self.skip_transparent(pop + 1, end);
+        if fallback <= start || fallback >= end || self.op(fallback) != Some(Op::PUSH_NULL) {
+            return Ok(None);
+        }
+        let (mut generator, exit, short_circuit) = if matches!(constructor.as_str(), "all" | "any")
+        {
+            let Some((header, exit, short)) = (start..fallback).find_map(|header| {
+                let (exit, short) =
+                    self.genexpr_boolean_loop(header, fallback, constructor == "any")?;
+                Some((header, exit, short))
+            }) else {
+                return Ok(None);
+            };
+            (start..header, exit, Some(short))
+        } else {
+            let Some((header, exit)) = self.genexpr_collection_loop(start, fallback, &constructor)
+            else {
+                return Ok(None);
+            };
+            (start + 1..header, exit, None)
+        };
+        while generator.end > generator.start
+            && matches!(self.op(generator.end - 1), Some(Op::NOP | Op::NOT_TAKEN))
+        {
+            generator.end -= 1;
+        }
+        if generator.end > generator.start && self.op(generator.end - 1) == Some(Op::PUSH_NULL) {
+            generator.end -= 1;
+        }
+        let fallback_call = fallback + 1 + generator.len();
+        if fallback_call >= end
+            || self.op(fallback_call) != Some(Op::CALL)
+            || self.arg(fallback_call) != Some(1)
+            || !self.same_collection_path(generator.clone(), fallback + 1)
+        {
+            return Ok(None);
+        }
+        let slow = fallback_call + 1;
+        let Some(next) = self.genexpr_collection_resume(exit, fallback, slow, end) else {
+            return Ok(None);
+        };
+        if short_circuit.is_some_and(|short| {
+            self.genexpr_collection_resume(short.start, short.end, slow, end) != Some(next)
+        }) {
+            return Ok(None);
+        }
+        let Ok(Some(value @ Expr::GeneratorExpr { .. })) = self.evaluate_expression(generator)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((call(name(constructor), vec![value], vec![]), next)))
+    }
+
+    fn genexpr_collection_loop(
+        &self,
+        start: usize,
+        limit: usize,
+        constructor: &str,
+    ) -> Option<(usize, usize)> {
+        let (build, append) = if constructor == "set" {
+            (Op::BUILD_SET, Op::SET_ADD)
+        } else {
+            (Op::BUILD_LIST, Op::LIST_APPEND)
+        };
+        if self.op(start) != Some(build) || self.arg(start) != Some(0) {
+            return None;
+        }
+        let depth = if self.version >= (3, 15) { 3 } else { 2 };
+        let header = (start + 1..limit.saturating_sub(3)).find(|&i| {
+            self.op(i) == Some(Op::FOR_ITER)
+                && self.op(i + 1) == Some(append)
+                && self.arg(i + 1) == Some(depth)
+                && self.op(i + 2) == Some(Op::JUMP_BACKWARD)
+                && self.target(i + 2) == Some(i)
+                && self.op(i + 3) == Some(Op::END_FOR)
+                && self.target(i) == Some(i + 3)
+        })?;
+        let mut exit = self.skip_transparent(header + 4, limit);
+        if constructor == "tuple" {
+            if self.op(exit) != Some(Op::CALL_INTRINSIC_1) || self.arg(exit) != Some(6) {
+                return None;
+            }
+            exit = self.skip_transparent(exit + 1, limit);
+        }
+        Some((header, exit))
+    }
+
+    fn genexpr_boolean_loop(
+        &self,
+        header: usize,
+        limit: usize,
+        shortcut_value: bool,
+    ) -> Option<(usize, Range<usize>)> {
+        let test = header + 2;
+        let branch = if shortcut_value {
+            Op::POP_JUMP_IF_TRUE
+        } else {
+            Op::POP_JUMP_IF_FALSE
+        };
+        if self.op(header) != Some(Op::FOR_ITER)
+            || self.instrs.get(header + 1)?.op_name != "TO_BOOL"
+            || self.op(test) != Some(branch)
+        {
+            return None;
+        }
+        let back = self.skip_transparent(test + 1, limit);
+        let shortcut = self.target(test)?;
+        let exhausted = self.target(header)?;
+        if shortcut != back + 1
+            || shortcut + 1 >= exhausted
+            || exhausted >= limit
+            || self.op(back) != Some(Op::JUMP_BACKWARD)
+            || self.target(back) != Some(header)
+            || self.instrs.get(shortcut)?.op_name != "POP_ITER"
+            || self.op(exhausted) != Some(Op::END_FOR)
+        {
+            return None;
+        }
+        let short_result = shortcut + 1;
+        let full_result = self.skip_transparent(exhausted + 1, limit);
+        let loads_bool = |index, expected| {
+            self.op(index) == Some(Op::LOAD_CONST)
+                && self.instrs.get(index).is_some_and(
+                    |ins| matches!(ins.arg_val, Some(Value::Bool(value)) if value == expected),
+                )
+        };
+        if full_result >= limit
+            || !loads_bool(short_result, shortcut_value)
+            || !loads_bool(full_result, !shortcut_value)
+        {
+            return None;
+        }
+        Some((full_result + 1, short_result + 1..exhausted))
+    }
+
+    fn genexpr_collection_resume(
+        &self,
+        fast: usize,
+        fallback: usize,
+        slow: usize,
+        end: usize,
+    ) -> Option<usize> {
+        if self.op(fast) == Some(Op::JUMP_FORWARD)
+            && self.skip_transparent(fast + 1, end) == fallback
+        {
+            return self
+                .target(fast)
+                .filter(|&join| slow <= join && join <= end);
+        }
+        // The optimizer can duplicate the final use of the collection and its return.
+        // Continue with only the fallback copy, after checking that both tails agree.
+        let terminal = (fast..fallback)
+            .find(|&i| matches!(self.op(i), Some(Op::RETURN_VALUE | Op::RETURN_CONST)))?;
+        (slow + (terminal + 1 - fast) <= end
+            && self.skip_transparent(terminal + 1, fallback) == fallback
+            && self.same_collection_path(fast..terminal + 1, slow))
+        .then_some(slow)
+    }
+
+    fn same_collection_path(&self, fast: Range<usize>, slow: usize) -> bool {
+        let slow_end = slow + fast.len();
+        fast.clone().zip(slow..slow_end).all(|(a, b)| {
+            let (Some(left), Some(right)) = (self.instrs.get(a), self.instrs.get(b)) else {
+                return false;
+            };
+            if left.op_name != right.op_name || left.op_code != right.op_code {
+                return false;
+            }
+            match (self.target(a), self.target(b)) {
+                (None, None) => {
+                    left.op_arg == right.op_arg
+                        && left.arg_repr == right.arg_repr
+                        && BytecodeComparer::values_equal(
+                            left.arg_val.as_ref(),
+                            right.arg_val.as_ref(),
+                            0,
+                        )
+                        .is_ok_and(|equal| equal)
+                }
+                (Some(a), Some(b)) => {
+                    (fast.start..=fast.end).contains(&a) && b == slow + (a - fast.start)
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
+impl ComprehensionParts {
+    fn into_expression(self, kind: i32, name: &str) -> DecodeResult<Expr> {
+        let Self {
+            element,
+            key,
+            clauses,
+        } = self;
+        Ok(match kind {
+            Op::BUILD_LIST => Expr::ListCompExpr { element, clauses },
+            Op::BUILD_SET => Expr::SetCompExpr { element, clauses },
+            Op::BUILD_MAP => Expr::DictCompExpr {
+                key: key.ok_or_else(|| {
+                    fail(format!(
+                        "dict comprehension '{name}' has no key/value expression"
+                    ))
+                })?,
+                value: element,
+                clauses,
+            },
+            _ => Expr::GeneratorExpr { element, clauses },
+        })
+    }
+}

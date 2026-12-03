@@ -1,0 +1,5 @@
+pycrv
+Copyright 2026 plfj
+
+pycrv was translated into Rust from pycrune, the original C# implementation
+by hngocuyen: https://github.com/hngocuyen/pycrune

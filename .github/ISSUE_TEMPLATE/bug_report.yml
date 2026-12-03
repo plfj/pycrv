@@ -1,0 +1,23 @@
+name: Bug report
+description: Report incorrect output, a verification mismatch, or a crash.
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and operating system
+      description: Include the pycrv release or commit, your operating system, and the CPython version that produced the bytecode.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the command and a small Python source example or disassembly.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

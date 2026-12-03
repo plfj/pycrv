@@ -1,0 +1,1259 @@
+//! Reconstruction of Python syntax from bytecode.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use super::annotations::Annotation;
+use super::compiler_artifacts::CompilerArtifacts;
+use super::exception_regions::FinallyExits;
+use super::symbolic_stack::SymbolicStack;
+use crate::analysis::synthetic_cleanup_pass::SyntheticCleanupPass;
+use crate::ast::ast_budget::AstBudget;
+use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
+use crate::model::fail_fast_exception::FailFastException;
+use crate::model::op_codes::OpCodes as Op;
+use crate::model::python_code_object::{PythonCodeObject, PythonValue as Value};
+use crate::model::python_instruction::PythonInstruction as Instruction;
+
+pub(super) type DecodeResult<T> = Result<T, FailFastException>;
+pub(super) type Recognition<T> = DecodeResult<Option<(T, usize)>>;
+pub(super) const MAX_DEPTH: usize = 64;
+pub(super) const PLACEHOLDER: &str = "\0pycrv_";
+
+#[derive(Clone, Copy)]
+pub(super) struct LoopRegion {
+    pub(super) header: usize,
+    pub(super) body: usize,
+    pub(super) body_end: usize,
+    pub(super) exit: Option<usize>,
+    pub(super) break_at: Option<usize>,
+    pub(super) iterator: bool,
+    pub(super) inlined_break: bool,
+}
+
+/// Reconstructs the syntax tree for one normalized Python code object.
+pub struct StructuralDecompiler<'a> {
+    pub(super) code: &'a PythonCodeObject,
+    pub(super) instrs: &'a [Instruction],
+    offset_to_index: BTreeMap<i32, usize>,
+    first_jump_to: BTreeMap<i32, usize>,
+    pub(super) depth: usize,
+    pub(super) loops: Vec<LoopRegion>,
+    pub(super) active_handlers: BTreeSet<usize>,
+    pub(super) finally_exits: Vec<FinallyExits>,
+    pub(super) handler_stops: BTreeSet<usize>,
+    pub(super) with_depth: usize,
+    pub(super) cleared_fast_vars: BTreeSet<String>,
+    pub(super) active_kw_names: Option<Vec<String>>,
+    pub(super) type_params: Vec<String>,
+    pub(super) deferred_annotations: BTreeMap<i32, Annotation>,
+    pub(super) compiler_artifacts: CompilerArtifacts,
+    dead_branches: BTreeMap<usize, Stmt>,
+    pub(super) version: (u32, u32),
+}
+
+impl<'a> StructuralDecompiler<'a> {
+    /// Creates a decompiler for a decoded code object.
+    pub fn new(code: &'a PythonCodeObject) -> Self {
+        let instrs = &code.instructions;
+        let mut offset_to_index = BTreeMap::new();
+        let mut first_jump_to = BTreeMap::new();
+        let mut cleared_fast_vars = BTreeSet::new();
+        for (index, ins) in instrs.iter().enumerate() {
+            offset_to_index.entry(ins.offset).or_insert(index);
+            if let Some(target) = ins.target_offset {
+                first_jump_to.entry(target).or_insert(index);
+            }
+            if ins.op_code == Op::LOAD_FAST_AND_CLEAR {
+                let text = operand_text(ins);
+                let (name, _) = strip_null(&text);
+                if !name.is_empty() {
+                    cleared_fast_vars.insert(name.to_owned());
+                }
+            }
+        }
+        let mut version = code.python_version.split('.');
+        let version = (
+            version.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+            version.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+        );
+        Self {
+            code,
+            instrs,
+            offset_to_index,
+            first_jump_to,
+            depth: 0,
+            loops: Vec::new(),
+            active_handlers: BTreeSet::new(),
+            finally_exits: Vec::new(),
+            handler_stops: BTreeSet::new(),
+            with_depth: 0,
+            cleared_fast_vars,
+            active_kw_names: None,
+            type_params: Vec::new(),
+            deferred_annotations: BTreeMap::new(),
+            compiler_artifacts: CompilerArtifacts::new(code, version),
+            dead_branches: BTreeMap::new(),
+            version,
+        }
+    }
+
+    /// Decompiles the object's instructions in bytecode order.
+    pub fn decompile(&mut self) -> DecodeResult<Vec<Stmt>> {
+        self.active_kw_names = None;
+        self.type_params.clear();
+        self.deferred_annotations.clear();
+        self.decompile_body().map_err(|error| {
+            FailFastException::new(
+                format!("Error in code object '{}': {error}", self.code.name),
+                Some(Box::new(error)),
+            )
+        })
+    }
+
+    fn decompile_body(&mut self) -> DecodeResult<Vec<Stmt>> {
+        self.code.validate_control_flow()?;
+        self.dead_branches = self.plan_dead_branches();
+        let mut statements =
+            self.decompile_range(0..self.instrs.len(), &mut SymbolicStack::default())?;
+        let mut modified = BTreeSet::new();
+        let mut global_modified = BTreeSet::new();
+        for ins in self.instrs {
+            match ins.op_code {
+                Op::STORE_DEREF | Op::DELETE_DEREF => {
+                    let name = operand_text(ins);
+                    if self.code.free_vars.contains(&name) {
+                        modified.insert(name);
+                    }
+                }
+                Op::STORE_GLOBAL | Op::DELETE_GLOBAL => {
+                    let name = operand_text(ins);
+                    if !name.is_empty() {
+                        global_modified.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !modified.is_empty() {
+            statements.insert(
+                0,
+                Stmt::NonlocalStmt {
+                    names: modified.into_iter().collect(),
+                },
+            );
+        }
+        if !global_modified.is_empty() {
+            statements.insert(
+                0,
+                Stmt::GlobalStmt {
+                    names: global_modified.into_iter().collect(),
+                },
+            );
+        }
+        self.preserve_unreachable_else(&mut statements);
+        if self.version >= (3, 12) {
+            self.merge_trailing_conditional_return(&mut statements)?;
+        }
+        self.append_unused_name_references(&mut statements);
+        AstBudget::new().statements(&statements)?;
+        SyntheticCleanupPass::clean_statements(statements)
+    }
+
+    fn merge_trailing_conditional_return(&self, statements: &mut Vec<Stmt>) -> DecodeResult<()> {
+        if self
+            .instrs
+            .iter()
+            .rposition(|ins| matches!(ins.op_code, Op::RETURN_VALUE | Op::RETURN_CONST))
+            .is_some_and(|last| self.returns_borrowed_local(last))
+        {
+            return Ok(());
+        }
+        while let [
+            ..,
+            Stmt::IfStmt {
+                condition,
+                then_body,
+                else_body,
+            },
+            Stmt::ReturnStmt {
+                value,
+                from_return_const: false,
+            },
+        ] = statements.as_slice()
+        {
+            if else_body.is_empty() {
+                if let [
+                    Stmt::ReturnStmt {
+                        value: then_value,
+                        from_return_const: false,
+                    },
+                ] = then_body.as_slice()
+                {
+                    let value = Expr::TernaryExpr {
+                        condition: condition.clone(),
+                        if_true: then_value
+                            .clone()
+                            .unwrap_or_else(|| Box::new(constant(None))),
+                        if_false: value.clone().unwrap_or_else(|| Box::new(constant(None))),
+                    };
+                    AstBudget::expression_size(&value)?;
+                    statements.truncate(statements.len() - 2);
+                    statements.push(return_stmt(value, false));
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    pub(super) fn returns_borrowed_local(&self, index: usize) -> bool {
+        // CPython's final conditional-expression arm loads an owning reference
+        // when it returns a local. Preserve a standalone return that borrows it.
+        self.op(index) == Some(Op::RETURN_VALUE)
+            && index
+                .checked_sub(1)
+                .and_then(|prev| self.instrs.get(prev))
+                .is_some_and(|ins| ins.op_name == "LOAD_FAST_BORROW")
+    }
+
+    pub(super) fn decompile_range(
+        &mut self,
+        range: Range<usize>,
+        stack: &mut SymbolicStack,
+    ) -> DecodeResult<Vec<Stmt>> {
+        if self.depth >= MAX_DEPTH {
+            return Err(fail("decompilation nesting exceeds 64 levels"));
+        }
+        if range.start > range.end || range.end > self.instrs.len() {
+            return Err(fail(format!("instruction range {range:?} out of bounds")));
+        }
+        self.depth += 1;
+        let result = self.decompile_range_inner(range, stack);
+        self.depth -= 1;
+        result
+    }
+
+    fn decompile_range_inner(
+        &mut self,
+        range: Range<usize>,
+        stack: &mut SymbolicStack,
+    ) -> DecodeResult<Vec<Stmt>> {
+        let mut statements = Vec::new();
+        let mut budget = AstBudget::new();
+        let mut index = range.start;
+        while index < range.end {
+            if self.handler_stops.contains(&index) {
+                break;
+            }
+            let ins = self.instruction(index)?;
+            let before = statements.len();
+            let at_statement = stack.count() == 0;
+            let next = self
+                .decompile_at(index, range.end, stack, &mut statements)
+                .map_err(|error| {
+                    FailFastException::new(
+                        format!("Error executing [{ins}] at index {index}: {error}"),
+                        Some(Box::new(error)),
+                    )
+                })?;
+            if next <= index || next > range.end {
+                return Err(fail(format!(
+                    "invalid successor {next} at offset {}",
+                    ins.offset
+                )));
+            }
+            if let Some(branch) = self.dead_branches.get(&index) {
+                if at_statement
+                    && (self.version < (3, 10)
+                        || (ins.op_code == Op::NOP
+                            && next == index + 1
+                            && statements.len() == before)
+                        || self.is_implicit_none_return(index..range.end))
+                {
+                    statements.insert(before.min(statements.len()), branch.clone());
+                }
+            }
+            budget.statements(statements.get(before..).unwrap_or_default())?;
+            index = next;
+        }
+        Ok(statements)
+    }
+
+    fn decompile_at(
+        &mut self,
+        index: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+        statements: &mut Vec<Stmt>,
+    ) -> DecodeResult<usize> {
+        let ins = self.instruction(index)?;
+        if let Some(next) = self.inlined_iterator_break(index, end) {
+            statements.push(Stmt::BreakStmt);
+            return Ok(next);
+        }
+        if self
+            .loops
+            .last()
+            .is_some_and(|region| region.break_at == Some(index))
+        {
+            statements.push(Stmt::BreakStmt);
+            return Ok(end);
+        }
+        if let Some((statement, next)) = self.try_finally_exit(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some(next) = self.skip_inline_exit_cleanup(index, end) {
+            return Ok(next);
+        }
+        if let Some(next) = self.try_annotation_marker(index, end, statements) {
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_except_return(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if matches!(
+            ins.op_code,
+            Op::PUSH_EXC_INFO | Op::POP_EXCEPT | Op::CHECK_EXC_MATCH
+        ) {
+            return Ok(end);
+        }
+        if let Some((region, next)) = self.try_legacy_try(index, end, stack)? {
+            statements.extend(region);
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_with(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if is_jump(ins.op_code) {
+            let target = self.require_target(ins)?;
+            if let Some(statement) = self.loop_jump(target) {
+                statements.push(statement);
+                return Ok(index + 1);
+            }
+            if target > index {
+                if target >= end
+                    && self.code.name == "<lambda>"
+                    && self.op(target) == Some(Op::RETURN_VALUE)
+                {
+                    // Legacy lambdas can jump out of one arm to a shared return.
+                    self.execute_instruction(target, stack, statements)?;
+                }
+                return Ok(target.min(end));
+            }
+            return Err(fail(format!(
+                "unrecognized back edge to offset {}",
+                self.instruction(target)?.offset
+            )));
+        }
+        if let Some((statement, next)) = self.try_import(index, end) {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_await_or_yield_from(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_genexpr_collection(index, end)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_inlined_comprehension(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_loop(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((region, next)) = self.try_unprotected_finally(index, end, stack)? {
+            statements.extend(region);
+            return Ok(next);
+        }
+        if let Some((region, next)) = self.try_exception_region(index, end, stack)? {
+            statements.extend(region);
+            return Ok(next);
+        }
+        if let Some((region, next)) = self.try_empty_except(index, end, stack)? {
+            statements.extend(region);
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_match(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_unpack_assignment(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_ternary(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_discarded_ternary(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_short_circuit(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((tail, next)) = self.try_duplicated_conditional_tail(index, end, stack)? {
+            statements.extend(tail);
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_assert(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_chained_assignment(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_walrus(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        if let Some((statement, next)) = self.try_conditional(index, end, stack)? {
+            statements.push(statement);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_chained_comparison(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        self.execute_instruction(index, stack, statements)?;
+        if matches!(ins.op_code, Op::RETURN_VALUE | Op::RETURN_CONST) {
+            return Ok(self.after_terminal(index, end));
+        }
+        Ok(index + 1)
+    }
+
+    pub(super) fn after_terminal(&self, index: usize, end: usize) -> usize {
+        (index + 1..end)
+            .find(|&candidate| {
+                self.instrs.get(candidate).is_some_and(|target| {
+                    target.is_jump_target
+                        && self
+                            .first_jump_to
+                            .get(&target.offset)
+                            .is_some_and(|&first| first <= index)
+                })
+            })
+            .unwrap_or(end)
+    }
+
+    pub(super) fn instruction(&self, index: usize) -> DecodeResult<&'a Instruction> {
+        self.instrs
+            .get(index)
+            .ok_or_else(|| fail(format!("instruction index {index} out of bounds")))
+    }
+
+    pub(super) fn op(&self, index: usize) -> Option<i32> {
+        self.instrs.get(index).map(|ins| ins.op_code)
+    }
+
+    pub(super) fn arg(&self, index: usize) -> Option<i32> {
+        self.instrs.get(index).and_then(|ins| ins.op_arg)
+    }
+
+    pub(super) fn source_line_at(&self, index: usize) -> Option<i32> {
+        self.instrs
+            .get(..=index)?
+            .iter()
+            .rev()
+            .find_map(|ins| ins.starts_line)
+    }
+
+    pub(super) fn index_of(&self, offset: i32) -> Option<usize> {
+        self.offset_to_index.get(&offset).copied()
+    }
+
+    pub(super) fn target(&self, index: usize) -> Option<usize> {
+        self.instrs
+            .get(index)
+            .and_then(|ins| ins.target_offset)
+            .and_then(|offset| self.index_of(offset))
+    }
+
+    pub(super) fn require_target(&self, ins: &Instruction) -> DecodeResult<usize> {
+        ins.target_offset
+            .and_then(|offset| self.index_of(offset))
+            .ok_or_else(|| {
+                fail(format!(
+                    "invalid jump target {:?} at offset {}",
+                    ins.target_offset, ins.offset
+                ))
+            })
+    }
+
+    pub(super) fn skip_ops(&self, start: usize, end: usize, ignored: &[i32]) -> usize {
+        start
+            + self
+                .instrs
+                .iter()
+                .take(end)
+                .skip(start)
+                .take_while(|ins| ignored.contains(&ins.op_code))
+                .count()
+    }
+
+    pub(super) fn skip_transparent(&self, start: usize, end: usize) -> usize {
+        self.skip_ops(
+            start,
+            end,
+            &[Op::NOP, Op::NOT_TAKEN, Op::CACHE, Op::EXTENDED_ARG],
+        )
+    }
+
+    pub(super) fn loop_jump(&self, target: usize) -> Option<Stmt> {
+        if self
+            .loops
+            .iter()
+            .any(|region| region.exit == Some(target) || region.break_at == Some(target))
+        {
+            Some(Stmt::BreakStmt)
+        } else if self
+            .loops
+            .iter()
+            .any(|region| target == region.header || target == region.body)
+        {
+            Some(Stmt::ContinueStmt)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn evaluate_expression(
+        &mut self,
+        range: Range<usize>,
+    ) -> DecodeResult<Option<Expr>> {
+        match self.evaluate_stack(range)? {
+            Some(mut stack) if stack.count() == 1 => Ok(Some(stack.pop()?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn evaluate_stack(
+        &mut self,
+        range: Range<usize>,
+    ) -> DecodeResult<Option<SymbolicStack>> {
+        let saved_keywords = self.active_kw_names.take();
+        let mut stack = SymbolicStack::default();
+        let result = self.decompile_range(range, &mut stack);
+        self.active_kw_names = saved_keywords;
+        Ok(result?.is_empty().then_some(stack))
+    }
+}
+
+pub(super) fn fail(message: impl Into<String>) -> FailFastException {
+    FailFastException::new(message, None)
+}
+
+pub(super) fn name(value: impl Into<String>) -> Expr {
+    Expr::NameExpr { name: value.into() }
+}
+
+pub(super) fn constant(value: Option<Value>) -> Expr {
+    Expr::ConstantExpr { value }
+}
+
+pub(super) const fn is_none(value: &Expr) -> bool {
+    matches!(value, Expr::ConstantExpr { value: None })
+}
+
+pub(super) fn operand_text(ins: &Instruction) -> String {
+    ins.arg_repr
+        .clone()
+        .or_else(|| ins.arg_val.as_ref().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
+pub(super) fn strip_null(value: &str) -> (&str, bool) {
+    let stripped = value
+        .strip_prefix("NULL|self + ")
+        .or_else(|| value.strip_prefix("NULL + "))
+        .or_else(|| value.strip_suffix(" + NULL|self"))
+        .or_else(|| value.strip_suffix(" + NULL"));
+    (stripped.unwrap_or(value), stripped.is_some())
+}
+
+pub(super) const fn is_jump(op: i32) -> bool {
+    matches!(
+        op,
+        Op::JUMP_FORWARD | Op::JUMP_BACKWARD | Op::JUMP_BACKWARD_NO_INTERRUPT
+    )
+}
+
+pub(super) const fn is_store(op: i32) -> bool {
+    matches!(
+        op,
+        Op::STORE_FAST | Op::STORE_NAME | Op::STORE_GLOBAL | Op::STORE_DEREF
+    )
+}
+
+pub(super) fn assignment(targets: Vec<Expr>, value: Expr) -> Stmt {
+    Stmt::AssignStmt {
+        targets,
+        value: Box::new(value),
+    }
+}
+
+pub(super) fn return_stmt(value: Expr, from_return_const: bool) -> Stmt {
+    Stmt::ReturnStmt {
+        value: Some(Box::new(value)),
+        from_return_const,
+    }
+}
+
+pub(super) fn subscript(target: Expr, index: Expr) -> Expr {
+    Expr::SubscriptExpr {
+        target: Box::new(target),
+        index: Box::new(index),
+    }
+}
+
+pub(super) fn starred(value: Expr) -> Expr {
+    Expr::StarredExpr {
+        value: Box::new(value),
+    }
+}
+
+pub(super) fn expression_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::NameExpr { name }
+        | Expr::ConstantExpr {
+            value: Some(Value::String(name)),
+        } => Some(name),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        Expr, Instruction, MAX_DEPTH, Op, PythonCodeObject, Stmt, StructuralDecompiler, Value,
+    };
+    use crate::decompiler::python_emitter::PythonEmitter;
+    use crate::decompiler::symbolic_stack::SymbolicStack;
+    use crate::model::exception_table_entry::ExceptionTableEntry;
+    use crate::model::frozen_set_value::FrozenSetValue;
+
+    fn instruction(offset: i32, op_code: i32, target_offset: Option<i32>) -> Instruction {
+        Instruction {
+            offset,
+            op_code,
+            op_name: Op::NAMED
+                .iter()
+                .find(|&&(_, code)| code == op_code)
+                .map_or_else(String::new, |&(name, _)| name.to_owned()),
+            op_arg: None,
+            arg_val: None,
+            arg_repr: None,
+            target_offset,
+            is_jump_target: false,
+            starts_line: None,
+        }
+    }
+
+    fn named_instructions(ops: &[(i32, Option<&str>, Option<i32>)]) -> Vec<Instruction> {
+        ops.iter()
+            .zip((0_i32..).step_by(2))
+            .map(|(&(op, name, target), offset)| Instruction {
+                arg_val: name.map(|name| Value::String(String::from(name))),
+                ..instruction(offset, op, target)
+            })
+            .collect()
+    }
+
+    fn code(instructions: Vec<Instruction>) -> PythonCodeObject {
+        PythonCodeObject {
+            name: "<module>".to_owned(),
+            qual_name: "<module>".to_owned(),
+            python_version: "3.14.0".to_owned(),
+            file_name: String::new(),
+            first_line_no: 1,
+            arg_count: 0,
+            pos_only_arg_count: 0,
+            kw_only_arg_count: 0,
+            stack_size: 1,
+            flags: 0,
+            constants: Vec::new(),
+            names: Vec::new(),
+            var_names: Vec::new(),
+            free_vars: Vec::new(),
+            cell_vars: Vec::new(),
+            instructions,
+            exception_table: Vec::new(),
+            nested_codes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn returns_a_literal_from_an_unprotected_try() {
+        let mut instructions = named_instructions(&[
+            (Op::NOP, None, None),
+            (Op::NOP, None, None),
+            (Op::LOAD_FAST, Some("value"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::LOAD_FAST, Some("value"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+        ]);
+        instructions[4].arg_val = Some(Value::Integer(223));
+        let mut code = code(instructions);
+        code.name = "f".to_owned();
+        code.exception_table.push(ExceptionTableEntry {
+            start: 12,
+            end: 20,
+            target: 20,
+            depth: 1,
+            last_i: true,
+        });
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        assert_eq!(
+            PythonEmitter::emit(&statements).unwrap(),
+            "try:\n    return 223\nfinally:\n    cleaned = value\n"
+        );
+    }
+
+    #[test]
+    fn restores_a_return_distributed_across_finalizer_arms() {
+        let mut instructions = named_instructions(&[
+            (Op::NOP, None, None),
+            (Op::NOP, None, None),
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(16)),
+            (Op::LOAD_FAST, Some("left"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::LOAD_FAST, Some("right"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(36)),
+            (Op::LOAD_FAST, Some("left"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::RERAISE, None, None),
+            (Op::LOAD_FAST, Some("right"), None),
+            (Op::STORE_FAST, Some("cleaned"), None),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+        ]);
+        instructions[6].arg_val = Some(Value::Integer(233));
+        instructions[10].arg_val = Some(Value::Integer(233));
+        let mut code = code(instructions);
+        code.name = "f".to_owned();
+        code.exception_table.push(ExceptionTableEntry {
+            start: 24,
+            end: 42,
+            target: 42,
+            depth: 1,
+            last_i: true,
+        });
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        assert_eq!(
+            PythonEmitter::emit(&statements).unwrap(),
+            "try:\n    return 233\nfinally:\n    if flag:\n        cleaned = left\n    else:\n        cleaned = right\n"
+        );
+    }
+
+    #[test]
+    fn restores_elided_metadata_inside_a_nested_suite() {
+        let mut instructions = named_instructions(&[
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(10)),
+            (Op::NOP, None, None),
+            (Op::LOAD_GLOBAL, Some("live"), None),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::RETURN_VALUE, None, None),
+        ]);
+        instructions[2].starts_line = Some(2);
+        instructions[3].starts_line = Some(3);
+        instructions[5].op_arg = Some(0);
+        let mut code = code(instructions);
+        code.name = "f".to_owned();
+        code.python_version = "3.11.0".to_owned();
+        code.names = vec!["removed".to_owned(), "live".to_owned()];
+        code.constants = vec![None, Some(Value::Bool(false)), Some(Value::Integer(99))];
+        let mut decoder = StructuralDecompiler::new(&code);
+        decoder.depth = 2;
+        let source = PythonEmitter::emit(&decoder.decompile().unwrap()).unwrap();
+        assert!(
+            source
+                .starts_with("if flag:\n    if False:\n        removed\n        [99]\n    live\n")
+        );
+    }
+
+    #[test]
+    fn distinguishes_dotted_import_bindings() {
+        let instructions = named_instructions(&[
+            (Op::LOAD_CONST, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::IMPORT_NAME, Some("alpha.beta.gamma"), None),
+            (Op::STORE_NAME, Some("alpha"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::IMPORT_NAME, Some("alpha.beta.gamma"), None),
+            (Op::IMPORT_FROM, Some("beta"), None),
+            (Op::LEGACY_ROT_TWO, None, None),
+            (Op::POP_TOP, None, None),
+            (Op::IMPORT_FROM, Some("gamma"), None),
+            (Op::STORE_NAME, Some("alpha"), None),
+            (Op::POP_TOP, None, None),
+            (Op::RETURN_CONST, None, None),
+        ]);
+        let code = code(instructions);
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        assert_eq!(
+            PythonEmitter::emit(&statements).unwrap(),
+            "import alpha.beta.gamma\nimport alpha.beta.gamma as alpha\n"
+        );
+    }
+
+    #[test]
+    fn preserves_unpacking_into_call_receivers() {
+        let mut instructions = named_instructions(&[
+            (Op::LOAD_NAME, Some("produce"), None),
+            (Op::CALL, None, None),
+            (Op::UNPACK_SEQUENCE, None, None),
+            (Op::LOAD_NAME, Some("receiver"), None),
+            (Op::NOP, None, None),
+            (Op::CALL, None, None),
+            (Op::STORE_ATTR, Some("a"), None),
+            (Op::LOAD_NAME, Some("receiver"), None),
+            (Op::NOP, None, None),
+            (Op::CALL, None, None),
+            (Op::STORE_ATTR, Some("b"), None),
+            (Op::RETURN_CONST, None, None),
+        ]);
+        instructions[2].op_arg = Some(2);
+        let code = code(instructions);
+        let statements = StructuralDecompiler::new(&code)
+            .decompile()
+            .expect("unpacking");
+        let source = PythonEmitter::emit(&statements).expect("source");
+        assert!(source.contains("receiver().a, receiver().b"));
+        assert_eq!(source.matches("produce()").count(), 1);
+    }
+
+    #[test]
+    fn restores_retained_literal_order_and_folded_set_size() {
+        let omega = Some(Value::String("omega".to_owned()));
+        let alpha = Some(Value::String("alpha".to_owned()));
+        let folded = Some(Value::FrozenSet(FrozenSetValue {
+            items: vec![alpha.clone(), omega.clone()],
+        }));
+        let mut instructions = named_instructions(&[
+            (Op::LOAD_NAME, Some("value"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::CONTAINS_OP, None, None),
+            (Op::STORE_NAME, Some("included"), None),
+            (Op::BUILD_SET, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::SET_UPDATE, None, None),
+            (Op::STORE_NAME, Some("values"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::STORE_NAME, Some("label"), None),
+            (Op::RETURN_CONST, None, None),
+        ]);
+        for index in [1, 5] {
+            instructions[index].op_arg = Some(2);
+            instructions[index].arg_val = folded.clone();
+        }
+        instructions[2].op_arg = Some(0);
+        instructions[4].op_arg = Some(0);
+        instructions[6].op_arg = Some(1);
+        instructions[8].op_arg = Some(1);
+        instructions[8].arg_val = alpha.clone();
+        let mut code = code(instructions);
+        code.constants = vec![omega, alpha, folded, None];
+        let statements = StructuralDecompiler::new(&code).decompile().expect("sets");
+        assert_eq!(
+            PythonEmitter::emit(&statements).expect("source"),
+            "included = value in {\"omega\", \"alpha\"}\nvalues = {\"omega\", \"alpha\", \"omega\"}\nlabel = \"alpha\"\n"
+        );
+    }
+
+    #[test]
+    fn resolves_expanded_offsets_to_first_instruction() {
+        let code = code(vec![
+            instruction(0, Op::JUMP_FORWARD, Some(8)),
+            instruction(8, Op::LOAD_CONST, None),
+            instruction(8, Op::POP_TOP, None),
+        ]);
+        let mut decoder = StructuralDecompiler::new(&code);
+        assert_eq!(decoder.target(0), Some(1));
+        let statements = decoder.decompile().expect("valid normalized instructions");
+        assert!(matches!(statements.as_slice(), [Stmt::ExprStmt { .. }]));
+    }
+
+    #[test]
+    fn restores_one_return_after_multiple_exception_paths() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_GLOBAL, Some("g"), None),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_FAST, Some("x"), None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::LOAD_GLOBAL, Some("ValueError"), None),
+            (Op::CHECK_EXC_MATCH, None, None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(24)),
+            (Op::POP_TOP, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::LOAD_FAST, Some("x"), None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::LOAD_GLOBAL, Some("TypeError"), None),
+            (Op::CHECK_EXC_MATCH, None, None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(40)),
+            (Op::POP_TOP, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::LOAD_FAST, Some("x"), None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::NOP, None, None),
+            (Op::RERAISE, None, None),
+        ]));
+        code.name = String::from("f");
+        code.exception_table.push(ExceptionTableEntry {
+            start: 0,
+            end: 4,
+            target: 8,
+            depth: 0,
+            last_i: false,
+        });
+        let statements = StructuralDecompiler::new(&code)
+            .decompile()
+            .expect("duplicated exception continuations");
+        let [
+            Stmt::TryStmt {
+                handlers,
+                else_body,
+                ..
+            },
+            Stmt::ReturnStmt {
+                value: Some(value), ..
+            },
+        ] = statements.as_slice()
+        else {
+            panic!("expected one return after the try: {statements:?}");
+        };
+        assert_eq!(handlers.len(), 2);
+        assert!(handlers.iter().all(|clause| clause.body.is_empty()));
+        assert!(else_body.is_empty());
+        assert!(matches!(value.as_ref(), Expr::NameExpr { name } if name == "x"));
+    }
+
+    #[test]
+    fn reconstructs_out_of_line_nested_handlers() {
+        let mut code = code(named_instructions(&[
+            (Op::NOP, None, None),
+            (Op::NOP, None, None),
+            (Op::LOAD_NAME, Some("work"), None),
+            (Op::STORE_NAME, Some("result"), None),
+            (Op::LOAD_NAME, Some("success"), None),
+            (Op::STORE_NAME, Some("result"), None),
+            (Op::NOP, None, None),
+            // The outer else ends with a conditional expression discarded on both paths.
+            (Op::LOAD_NAME, Some("result"), None),
+            (Op::POP_JUMP_IF_NONE, None, Some(24)),
+            (Op::LOAD_NAME, Some("useful"), None),
+            (Op::POP_TOP, None, None),
+            (Op::JUMP_FORWARD, None, Some(28)),
+            (Op::LOAD_CONST, None, None),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::RETURN_VALUE, None, None),
+            // Inner except and its finally.
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::LOAD_NAME, Some("A"), None),
+            (Op::CHECK_EXC_MATCH, None, None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(50)),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_NAME, Some("fallback"), None),
+            (Op::STORE_NAME, Some("result"), None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::JUMP_BACKWARD_NO_INTERRUPT, None, Some(12)),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+            // Outer except and its finally.
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::LOAD_NAME, Some("B"), None),
+            (Op::CHECK_EXC_MATCH, None, None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(86)),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_NAME, Some("other"), None),
+            (Op::STORE_NAME, Some("result"), None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::JUMP_BACKWARD_NO_INTERRUPT, None, Some(28)),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+            (Op::PUSH_EXC_INFO, None, None),
+            (Op::RERAISE, None, None),
+            (Op::COPY, None, None),
+            (Op::POP_EXCEPT, None, None),
+            (Op::RERAISE, None, None),
+        ]));
+        code.exception_table = [
+            (4, 8, 32, false),
+            (8, 12, 58, false),
+            (14, 28, 94, false),
+            (32, 46, 52, true),
+            (46, 50, 58, false),
+            (50, 52, 52, true),
+            (52, 58, 58, false),
+            (58, 62, 62, true),
+            (62, 68, 68, false),
+            (68, 82, 88, true),
+            (82, 86, 94, false),
+            (86, 88, 88, true),
+            (88, 94, 94, false),
+            (94, 98, 98, true),
+        ]
+        .into_iter()
+        .map(|(start, end, target, last_i)| ExceptionTableEntry {
+            start,
+            end,
+            target,
+            depth: i32::from(last_i),
+            last_i,
+        })
+        .collect();
+        let expected = concat!(
+            "try:\n",
+            "    try:\n",
+            "        result = work\n",
+            "    except A:\n",
+            "        result = fallback\n",
+            "    else:\n",
+            "        result = success\n",
+            "    finally:\n",
+            "        pass\n",
+            "except B:\n",
+            "    result = other\n",
+            "else:\n",
+            "    useful if result is not None else None\n",
+            "finally:\n",
+            "    pass\n",
+        );
+        let check_source = |code: &PythonCodeObject| {
+            let statements = StructuralDecompiler::new(code)
+                .decompile()
+                .expect("nested exception regions");
+            let source = PythonEmitter::emit(&statements).expect("valid Python source");
+            assert_eq!(source, expected);
+        };
+        check_source(&code);
+
+        // CPython 3.12 shares the discard and can duplicate the implicit module return.
+        code.python_version = String::from("3.12.0");
+        for ins in &mut code.instructions {
+            *ins = match ins.offset {
+                20 | 30 => instruction(ins.offset, Op::NOP, None),
+                22 => instruction(ins.offset, Op::JUMP_FORWARD, Some(26)),
+                28 | 84 => instruction(ins.offset, Op::RETURN_CONST, None),
+                _ => continue,
+            };
+        }
+        check_source(&code);
+    }
+
+    #[test]
+    fn retains_short_circuit_lambda_match_guard_and_following_nop() {
+        let mut lambda = code(named_instructions(&[
+            (Op::LOAD_NAME, Some("flag"), None),
+            (Op::RETURN_VALUE, None, None),
+        ]));
+        lambda.name = String::from("<lambda>");
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_NAME, Some("enabled"), None),
+            (Op::POP_JUMP_IF_TRUE, None, Some(18)),
+            (Op::NOT_TAKEN, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::MAKE_FUNCTION, None, None),
+            (Op::PUSH_NULL, None, None),
+            (Op::CALL, None, None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(24)),
+            (Op::NOT_TAKEN, None, None),
+            (Op::NOP, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::POP_TOP, None, None),
+            (Op::NOP, None, None),
+        ]));
+        code.instructions[3].arg_val = Some(Value::Code(Arc::new(lambda)));
+        code.instructions[6].op_arg = Some(0);
+        let (guard, body, fail) = StructuralDecompiler::new(&code)
+            .try_match_guard(0, 11, 12..=12, false)
+            .expect("lambda match guard");
+        assert_eq!(
+            PythonEmitter::emit_expr(&guard).expect("valid Python expression"),
+            "enabled or (lambda: flag)()",
+        );
+        assert_eq!((body, fail), (9, 12));
+    }
+
+    #[test]
+    fn chained_comparison_in_match_guard_skips_its_failure_cleanup() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_CONST, None, None),
+            (Op::LOAD_NAME, Some("length"), None),
+            (Op::SWAP, None, None),
+            (Op::COPY, None, None),
+            (Op::COMPARE_OP, Some("<"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(24)),
+            (Op::NOT_TAKEN, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::COMPARE_OP, Some("<"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(32)),
+            (Op::NOT_TAKEN, None, None),
+            (Op::JUMP_FORWARD, None, Some(28)),
+            (Op::POP_TOP, None, None),
+            (Op::JUMP_FORWARD, None, Some(32)),
+            (Op::NOP, None, None),
+            (Op::RETURN_CONST, None, None),
+            (Op::NOP, None, None),
+        ]));
+        code.instructions[0].arg_val = Some(Value::Long(0));
+        code.instructions[7].arg_val = Some(Value::Long(10));
+        code.instructions[2].op_arg = Some(2);
+        code.instructions[3].op_arg = Some(2);
+        let (guard, body, fail) = StructuralDecompiler::new(&code)
+            .try_match_guard(0, 16, 16..=16, false)
+            .expect("chained comparison in case guard");
+        assert_eq!(
+            PythonEmitter::emit_expr(&guard).expect("valid Python expression"),
+            "0 < length < 10",
+        );
+        assert_eq!((body, fail), (14, 16));
+    }
+
+    #[test]
+    fn conditional_lambda_keeps_method_calls_in_their_respective_arms() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(14)),
+            (Op::NOT_TAKEN, None, None),
+            (Op::LOAD_FAST, Some("text"), None),
+            (Op::LOAD_ATTR, Some("strip + NULL|self"), None),
+            (Op::CALL, None, None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::LOAD_FAST, Some("text"), None),
+            (Op::LOAD_ATTR, Some("title + NULL|self"), None),
+            (Op::CALL, None, None),
+            (Op::RETURN_VALUE, None, None),
+        ]));
+        code.name = String::from("<lambda>");
+        let statements = StructuralDecompiler::new(&code)
+            .decompile()
+            .expect("conditional lambda body");
+        assert_eq!(
+            PythonEmitter::emit(&statements).expect("valid Python source"),
+            "return text.strip() if flag else text.title()\n",
+        );
+    }
+
+    #[test]
+    fn recovers_the_conditional_test_of_a_duplicated_lambda_return() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(12)),
+            (Op::LOAD_FAST, Some("left"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(20)),
+            (Op::LOAD_FAST, Some("yes"), None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::LOAD_FAST, Some("right"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(20)),
+            (Op::LOAD_FAST, Some("yes"), None),
+            (Op::RETURN_VALUE, None, None),
+            (Op::LOAD_FAST, Some("no"), None),
+            (Op::RETURN_VALUE, None, None),
+        ]));
+        code.name = String::from("<lambda>");
+        let statements = StructuralDecompiler::new(&code)
+            .decompile()
+            .expect("conditional lambda body");
+        assert_eq!(
+            PythonEmitter::emit(&statements).expect("valid Python source"),
+            "return yes if (left if flag else right) else no\n",
+        );
+    }
+
+    #[test]
+    fn recovers_the_conditional_test_of_a_shared_lambda_return() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_FAST, Some("flag"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(10)),
+            (Op::LOAD_FAST, Some("left"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(18)),
+            (Op::JUMP_FORWARD, None, Some(14)),
+            (Op::LOAD_FAST, Some("right"), None),
+            (Op::POP_JUMP_IF_FALSE, None, Some(18)),
+            (Op::LOAD_FAST, Some("yes"), None),
+            (Op::JUMP_FORWARD, None, Some(20)),
+            (Op::LOAD_FAST, Some("no"), None),
+            (Op::RETURN_VALUE, None, None),
+        ]));
+        code.name = String::from("<lambda>");
+        code.python_version = String::from("3.11.0");
+        let statements = StructuralDecompiler::new(&code)
+            .decompile()
+            .expect("conditional lambda body");
+        assert_eq!(
+            PythonEmitter::emit(&statements).expect("valid Python source"),
+            "return yes if (left if flag else right) else no\n",
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_targets_and_unrecognized_cycles() {
+        for (op, offset, message) in [
+            (Op::JUMP_FORWARD, i32::MAX, "invalid jump target"),
+            (Op::JUMP_BACKWARD, 0, "unrecognized back edge"),
+        ] {
+            let code = code(vec![instruction(0, op, Some(offset))]);
+            let error = StructuralDecompiler::new(&code)
+                .decompile()
+                .expect_err("malformed control flow");
+            assert!(error.to_string().contains(message));
+        }
+    }
+
+    #[test]
+    fn rejects_range_and_recursion_overflow() {
+        let code = code(vec![]);
+        let mut decoder = StructuralDecompiler::new(&code);
+        let mut stack = SymbolicStack::default();
+        assert!(decoder.decompile_range(0..usize::MAX, &mut stack).is_err());
+        decoder.depth = MAX_DEPTH;
+        let error = decoder
+            .decompile_range(0..0, &mut stack)
+            .expect_err("depth limit");
+        assert!(error.to_string().contains("nesting"));
+    }
+}
