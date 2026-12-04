@@ -1,0 +1,231 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  line-height: 1.6;
+  color: #162631;
+  background: #f5f8f9;
+  --deep: #102530;
+  --mint: #8ee5cd;
+  --border: #d7e1e5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body,
+figure,
+dd {
+  margin: 0;
+}
+
+a {
+  color: #005d50;
+  text-underline-offset: 0.2em;
+}
+
+:focus-visible {
+  outline: 3px solid #b85b12;
+  outline-offset: 0.2rem;
+}
+
+.skip-link {
+  position: absolute;
+  z-index: 1;
+  inset: 0.75rem auto auto 0.75rem;
+  padding: 0.5rem 0.75rem;
+  background: white;
+  transform: translateY(-150%);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
+.shell {
+  width: min(100% - 2rem, 65rem);
+  margin-inline: auto;
+}
+
+.hero {
+  color: #f6fbfc;
+  background: radial-gradient(ellipse at 85% 0%, #1b4b54, transparent 60%), var(--deep);
+}
+
+nav,
+nav ul {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+}
+
+nav {
+  justify-content: space-between;
+  border-bottom: 1px solid #41616b;
+  padding-block: 0.9rem;
+}
+
+nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+nav a {
+  display: inline-block;
+  padding-block: 0.25rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+nav a:hover {
+  text-decoration: underline;
+}
+
+.brand {
+  color: var(--mint);
+  font: 700 1.3rem ui-monospace, monospace;
+}
+
+.hero-body {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(15rem, 2fr);
+  align-items: center;
+  gap: 2.5rem;
+  padding-block: clamp(2.5rem, 7vw, 5rem);
+}
+
+.eyebrow,
+.workflow figcaption {
+  color: var(--mint);
+  font-weight: 700;
+}
+
+.eyebrow {
+  margin: 0 0 0.85rem;
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.18;
+}
+
+.hero h1 {
+  margin: 0;
+  font-size: clamp(2.35rem, 5.2vw, 4rem);
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+
+.lead {
+  max-width: 58ch;
+  color: #d7e8ec;
+  font-size: 1.1rem;
+}
+
+.primary-link {
+  display: inline-block;
+  padding: 0.58rem 0.9rem;
+  border-radius: 0.45rem;
+  background: var(--mint);
+  color: var(--deep);
+  font-weight: 700;
+}
+
+.primary-link:hover {
+  background: #bdf1e3;
+}
+
+.workflow {
+  border: 1px solid #54747d;
+  border-radius: 0.75rem;
+  padding: 1.25rem 1.4rem;
+  background: #142e3a;
+}
+
+.workflow ol {
+  margin: 0.4rem 0 0;
+  padding-inline-start: 1.4rem;
+}
+
+.workflow li {
+  padding: 0.5rem 0 0.5rem 0.25rem;
+}
+
+.workflow li + li {
+  border-top: 1px solid #41616b;
+}
+
+.workflow span {
+  display: block;
+  color: #c9dce2;
+  font-size: 0.9rem;
+}
+
+main {
+  padding-block: 2.5rem;
+}
+
+main section + section {
+  margin-top: 3rem;
+}
+
+h2 {
+  margin: 0 0 0.9rem;
+  font-size: clamp(1.55rem, 3vw, 2rem);
+}
+
+h3 {
+  margin-bottom: 0.45rem;
+}
+
+main p,
+footer p {
+  max-width: 75ch;
+}
+
+code {
+  font-family: ui-monospace, monospace;
+}
+
+pre {
+  overflow-x: auto;
+  border-radius: 0.6rem;
+  padding: 1rem 1.15rem;
+  color: #f5fbfc;
+  background: var(--deep);
+  font-size: 0.92rem;
+}
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.9rem;
+}
+
+.feature-grid div {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 1rem;
+  background: white;
+}
+
+.feature-grid dt {
+  margin-bottom: 0.35rem;
+  font-weight: 700;
+}
+
+footer {
+  border-top: 1px solid var(--border);
+  padding-block: 0.7rem;
+  color: #394d57;
+}
+
+@media (max-width: 46rem) {
+  .hero-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+}

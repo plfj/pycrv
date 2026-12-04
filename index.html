@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pycrv — Python .pyc Decompiler and Bytecode Verifier</title>
+  <meta name="description" content="Decompile Python .pyc files to .py source, verify matching bytecode, and inspect control flow with pycrv, a Rust CLI and library for CPython 3.8–3.15.">
+  <link rel="canonical" href="https://plfj.github.io/pycrv/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="pycrv">
+  <meta property="og:title" content="pycrv — Python .pyc Decompiler and Bytecode Verifier">
+  <meta property="og:description" content="Recover Python source from .pyc files and verify CPython 3.8–3.15 bytecode with a Rust CLI and library.">
+  <meta property="og:url" content="https://plfj.github.io/pycrv/">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareSourceCode",
+      "name": "pycrv",
+      "description": "A Rust CLI and library for Python .pyc decompilation, bytecode verification, and control-flow inspection.",
+      "url": "https://plfj.github.io/pycrv/",
+      "codeRepository": "https://github.com/plfj/pycrv",
+      "programmingLanguage": "Rust",
+      "runtimePlatform": "CPython 3.8–3.15",
+      "maintainer": {"@type": "Person", "name": "plfj", "url": "https://github.com/plfj"}
+    }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <header class="hero">
+    <div class="shell">
+      <nav aria-label="Main navigation">
+        <a class="brand" href="./">pycrv</a>
+        <ul>
+          <li><a href="#quick-start">Quick start</a></li>
+          <li><a href="#commands">Commands</a></li>
+          <li><a href="#compatibility">Compatibility</a></li>
+          <li><a href="https://github.com/plfj/pycrv">GitHub</a></li>
+        </ul>
+      </nav>
+      <div class="hero-body">
+        <div>
+          <p class="eyebrow">CPython 3.8–3.15 · Rust CLI and library</p>
+          <h1>Python .pyc decompiler and bytecode verifier</h1>
+          <p class="lead">Recover readable Python source from compiled bytecode. Recompile it with the matching interpreter to check whether the bytecode matches, including inside functions and other nested code objects.</p>
+          <a class="primary-link" href="#quick-start">Decompile a .pyc file</a>
+        </div>
+        <figure class="workflow">
+          <figcaption>From bytecode to verified source</figcaption>
+          <ol>
+            <li><code>input.pyc</code><span>Compiled Python</span></li>
+            <li><code>recovered.py</code><span>Reconstructed source</span></li>
+            <li><code>compare</code><span>Bytecode identity check</span></li>
+          </ol>
+        </figure>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell" id="content">
+    <section id="quick-start">
+      <h2>Decompile a .pyc file to Python source</h2>
+      <p>Install <a href="https://rustup.rs/">Rust 1.85 or later</a>, GNU Make and Bash, and the <a href="#compatibility">matching CPython interpreter</a>. Replace <code>input.pyc</code> below with the path to your compiled file.</p>
+      <pre tabindex="0" role="region" aria-label="Quick-start commands"><code>git clone https://github.com/plfj/pycrv.git
+cd pycrv
+make build
+make run ARGS="decompile input.pyc -o recovered.py"
+make run ARGS="compare input.pyc recovered.py"</code></pre>
+      <p><a href="https://github.com/plfj/pycrv#build-with-cargo-instead">Build with Cargo if Make or Bash is unavailable</a>, or follow the <a href="https://github.com/plfj/pycrv#worked-example">worked example</a> to create a <code>.pyc</code> file.</p>
+    </section>
+
+    <section id="commands">
+      <h2>Python bytecode analysis commands</h2>
+      <dl class="feature-grid">
+        <div>
+          <dt><a href="https://github.com/plfj/pycrv#decompile"><code>decompile</code></a></dt>
+          <dd>Reconstruct Python source and save it to a <code>.py</code> file.</dd>
+        </div>
+        <div>
+          <dt><a href="https://github.com/plfj/pycrv#compare"><code>compare</code></a></dt>
+          <dd>Compare normalized instructions, constants, and code-object metadata without running either program.</dd>
+        </div>
+        <div>
+          <dt><a href="https://github.com/plfj/pycrv#inspect"><code>inspect</code></a></dt>
+          <dd>Summarize basic blocks and exception scopes for a compiled code object.</dd>
+        </div>
+        <div>
+          <dt><a href="https://github.com/plfj/pycrv#batch"><code>batch</code></a></dt>
+          <dd>Check which <code>.pyc</code> files in a directory tree can be decompiled.</dd>
+        </div>
+      </dl>
+      <p>For trusted inputs, <a href="https://github.com/plfj/pycrv#verify"><code>verify</code></a> also compares the programs’ output and exit status. To use these tools in a Rust application, see the <a href="https://github.com/plfj/pycrv#using-the-rust-library">Rust library example</a>.</p>
+    </section>
+
+    <section id="compatibility">
+      <h2>CPython and platform compatibility</h2>
+      <p>pycrv supports CPython 3.8 through 3.15 bytecode on Linux, Windows, and macOS. Use an interpreter with the same <a href="https://github.com/plfj/pycrv#appendix-c-magic-numbers-and-bytecode-headers">bytecode magic number</a> as your <code>.pyc</code> file. The <a href="https://github.com/plfj/pycrv#supported-versions">compatibility table</a> lists the expected magic and interpreter command for each version.</p>
+      <p><a href="https://github.com/plfj/pycrv/actions/workflows/ci.yml">GitHub CI</a> tests CPython 3.13, 3.14, and 3.15 across Ubuntu, Windows, and macOS.</p>
+    </section>
+
+    <section id="faq">
+      <h2>Frequently asked questions</h2>
+      <h3>What is a Python .pyc file?</h3>
+      <p>A <code>.pyc</code> file stores compiled Python bytecode and code-object metadata. CPython often writes it to a <code>__pycache__</code> folder when a module is imported.</p>
+      <h3>Can pycrv recover the exact original source?</h3>
+      <p>Compilation discards comments, formatting, and some source-level choices. pycrv reconstructs readable Python; <a href="https://github.com/plfj/pycrv#bytecode-identity">bytecode identity</a> measures whether that reconstruction compiles to matching normalized code.</p>
+    </section>
+  </main>
+
+  <footer>
+    <div class="shell">
+      <p>Maintained by <a href="https://github.com/plfj">plfj</a>. Based on <a href="https://github.com/hngocuyen/pycrune">pycrune</a>, the original C# implementation by hngocuyen. See the repository for <a href="https://github.com/plfj/pycrv#license">licensing and redistribution details</a>.</p>
+    </div>
+  </footer>
+</body>
+</html>
