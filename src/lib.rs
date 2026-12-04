@@ -1,4 +1,17 @@
-//! Python bytecode decompilation and verification.
+//! Python `.pyc` decompilation and bytecode verification for `CPython` 3.8–3.15.
+//!
+//! Load a compiled code object with [`PyBridge`](core::py_bridge::PyBridge),
+//! reconstruct its syntax tree with [`StructuralDecompiler`](decompiler::structural_decompiler::StructuralDecompiler),
+//! and convert the tree to Python source with [`PythonEmitter`](decompiler::python_emitter::PythonEmitter).
+//!
+//! [`BytecodeComparer`](verification::bytecode_comparer::BytecodeComparer)
+//! recompiles recovered source with a matching interpreter and compares normalized
+//! bytecode, including nested code objects, without executing the programs.
+//! [`ControlFlowGraph`](cfg::control_flow_graph::ControlFlowGraph) exposes the
+//! basic blocks and edges for inspecting compiled code.
+//!
+//! See the [Rust library example](https://github.com/plfj/pycrv#using-the-rust-library)
+//! for a complete decompilation and verification workflow.
 
 /// Python abstract syntax tree.
 #[path = "AST"]
