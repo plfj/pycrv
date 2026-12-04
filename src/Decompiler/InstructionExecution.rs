@@ -1,11 +1,13 @@
 //! The symbolic effects of individual instructions.
 
 use super::assignments::store_statement;
+use super::patterns::MAX_PATTERN_ITEMS;
 use super::structural_decompiler::{
-    DecodeResult, PLACEHOLDER, StructuralDecompiler, assignment, constant, fail, is_none, name,
-    operand_text, return_stmt, starred, strip_null, subscript,
+    DecodeResult, PLACEHOLDER, StructuralDecompiler, assignment, call_operand, constant, fail,
+    is_none, name, operand_name, operand_text, return_stmt, starred, subscript,
 };
 use super::symbolic_stack::SymbolicStack;
+use crate::ast::ast_budget::AstBudget;
 use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
 use crate::model::frozen_set_value::FrozenSetValue;
 use crate::model::op_codes::OpCodes as Op;
@@ -300,9 +302,9 @@ impl StructuralDecompiler<'_> {
     ) -> DecodeResult<()> {
         let text = || operand_text(ins);
         let expr = match ins.op_code {
-            Op::PUSH_NULL => name(""),
+            Op::PUSH_NULL => Expr::NullMarkerExpr,
             Op::LOAD_ASSERTION_ERROR => Expr::AssertionErrorExpr,
-            Op::LOAD_LOCALS => name("locals()"),
+            Op::LOAD_LOCALS => call(name("locals"), vec![], vec![]),
             Op::LOAD_BUILD_CLASS => name("__build_class__"),
             Op::GET_ANEXT => name("anext"),
             Op::LOAD_CONST if ins.op_name == "LOAD_COMMON_CONSTANT" => {
@@ -316,10 +318,10 @@ impl StructuralDecompiler<'_> {
                     constant(ins.arg_val.clone())
                 }
             }
-            Op::LOAD_CONST => self
-                .compiler_artifacts
-                .folded_constant(index)
-                .unwrap_or_else(|| constant_expression(ins.arg_val.clone())),
+            Op::LOAD_CONST => match self.compiler_artifacts.folded_constant(index) {
+                Some(folded) => folded,
+                None => constant_expression(ins.arg_val.as_ref())?,
+            },
             Op::LOAD_FROM_DICT_OR_DEREF | Op::LOAD_FROM_DICT_OR_GLOBALS => {
                 if stack.count() > 0 {
                     stack.pop()?;
@@ -327,16 +329,14 @@ impl StructuralDecompiler<'_> {
                 name(text())
             }
             Op::LOAD_FAST_AND_CLEAR => {
-                let value = text();
-                let (value, _) = strip_null(&value);
+                let value = operand_name(ins);
                 if !value.is_empty() {
                     self.cleared_fast_vars.insert(value.to_owned());
                 }
                 return Ok(());
             }
             Op::LOAD_ATTR | Op::LOAD_GLOBAL => {
-                let value = text();
-                let (operand, has_call_slot) = strip_null(&value);
+                let (operand, has_call_slot) = call_operand(ins);
                 let expression = if ins.op_code == Op::LOAD_ATTR {
                     attribute(stack.pop()?, operand)
                 } else {
@@ -346,10 +346,10 @@ impl StructuralDecompiler<'_> {
                 if has_call_slot || ins.op_name == "LOAD_METHOD" {
                     if self.version >= (3, 13) {
                         stack.push_checked(expression)?;
-                        stack.push_checked(name(""))?;
+                        stack.push_checked(Expr::NullMarkerExpr)?;
                         return Ok(());
                     }
-                    stack.push_checked(name(""))?;
+                    stack.push_checked(Expr::NullMarkerExpr)?;
                 }
                 expression
             }
@@ -358,16 +358,15 @@ impl StructuralDecompiler<'_> {
                     return Err(fail("LOAD_SUPER_ATTR with stack underflow"));
                 }
                 stack.pop_count(3)?;
-                let value = text();
-                let (attribute_name, is_method) = strip_null(&value);
+                let (attribute_name, is_method) = call_operand(ins);
                 if is_method {
-                    stack.push_checked(name(""))?;
+                    stack.push_checked(Expr::NullMarkerExpr)?;
                 }
                 attribute(call(name("super"), vec![], vec![]), attribute_name)
             }
-            _ => name(strip_null(&text()).0),
+            _ => name(text()),
         };
-        stack.push_checked(expr)
+        stack.push_with_load_index(expr, (ins.op_code == Op::LOAD_CONST).then_some(index))
     }
 
     fn execute_stack(
@@ -500,7 +499,7 @@ impl StructuralDecompiler<'_> {
                 let values = stack.pop_count(count)?;
                 let keys = match keys {
                     Expr::TupleExpr { elements } => Some(elements),
-                    keys => constant_elements(&keys),
+                    keys => constant_elements(&keys)?,
                 };
                 let keys = keys
                     .filter(|keys| keys.len() == values.len())
@@ -532,13 +531,18 @@ impl StructuralDecompiler<'_> {
                     Expr::TupleExpr { elements }
                 }
             }
-            Op::LEGACY_BUILD_MAP_UNPACK | Op::LEGACY_BUILD_MAP_UNPACK_WITH_CALL => Expr::DictExpr {
-                entries: stack
+            Op::LEGACY_BUILD_MAP_UNPACK | Op::LEGACY_BUILD_MAP_UNPACK_WITH_CALL => {
+                let entries = stack
                     .pop_count(count)?
                     .into_iter()
                     .map(|item| (None, item))
-                    .collect(),
-            },
+                    .collect();
+                if ins.op_code == Op::LEGACY_BUILD_MAP_UNPACK_WITH_CALL {
+                    Expr::KeywordMappingExpr { entries }
+                } else {
+                    Expr::DictExpr { entries }
+                }
+            }
             Op::LEGACY_BUILD_SET_UNPACK => Expr::SetExpr {
                 elements: stack.pop_count(count)?.into_iter().map(starred).collect(),
             },
@@ -583,9 +587,12 @@ impl StructuralDecompiler<'_> {
         let value = match ins.op_code {
             Op::LIST_EXTEND => match stack.pop()? {
                 Expr::ListExpr { mut elements } => {
-                    if let Some(literal) =
-                        constant_elements(&source).filter(|_| elements.is_empty())
-                    {
+                    let literal = if elements.is_empty() {
+                        constant_elements(&source)?
+                    } else {
+                        None
+                    };
+                    if let Some(literal) = literal {
                         elements.extend(literal);
                     } else {
                         elements.push(starred(source));
@@ -607,28 +614,42 @@ impl StructuralDecompiler<'_> {
                     Expr::ConstantExpr {
                         value: Some(Value::FrozenSet(FrozenSetValue { mut items })),
                     } => {
+                        let mut budget = AstBudget::new();
+                        budget.constant_elements(&items)?;
                         // CPython folds three or more literal inputs into this
                         // update, even when repeated literals leave fewer members.
                         if let Some(first) = items.first().filter(|_| items.len() < 3) {
+                            for _ in items.len()..3 {
+                                budget.constant_elements(std::slice::from_ref(first))?;
+                            }
                             items.resize(3, first.clone());
                         }
                         elements.extend(items.into_iter().map(constant));
                     }
                     Expr::ConstantExpr {
                         value: Some(Value::Set(items)),
-                    } => elements.extend(items.into_iter().map(constant)),
+                    } => {
+                        AstBudget::new().constant_elements(&items)?;
+                        elements.extend(items.into_iter().map(constant));
+                    }
                     other => elements.push(starred(other)),
                 }
                 Expr::SetExpr { elements }
+            }
+            Op::DICT_MERGE => {
+                let (Expr::DictExpr { mut entries } | Expr::KeywordMappingExpr { mut entries }) =
+                    stack.pop()?
+                else {
+                    return Err(fail("DICT_MERGE target is not a keyword mapping"));
+                };
+                entries.push((None, source));
+                Expr::KeywordMappingExpr { entries }
             }
             _ => match stack.pop()? {
                 Expr::DictExpr { mut entries } => {
                     entries.push((None, source));
                     Expr::DictExpr { entries }
                 }
-                other if ins.op_code == Op::DICT_MERGE => Expr::DictExpr {
-                    entries: vec![(None, other), (None, source)],
-                },
                 other => other,
             },
         };
@@ -675,21 +696,19 @@ impl StructuralDecompiler<'_> {
             }
             _ => {
                 let parts = stack.pop_count(arg)?;
-                if parts
-                    .iter()
-                    .all(|part| matches!(part, Expr::ConstantExpr { .. }))
-                {
-                    let text: String = parts
-                        .iter()
-                        .filter_map(|part| match part {
-                            Expr::ConstantExpr { value: Some(value) } => Some(value.to_string()),
-                            _ => None,
-                        })
-                        .collect();
-                    constant(Some(Value::String(text)))
-                } else {
-                    Expr::JoinedStrExpr { parts }
+                let mut text = String::new();
+                for part in &parts {
+                    let Expr::ConstantExpr {
+                        value: Some(Value::String(fragment)),
+                    } = part
+                    else {
+                        return stack.push_checked(Expr::JoinedStrExpr { parts });
+                    };
+                    // The fragments came from the byte-budgeted stack, so their
+                    // total UTF-8 size is already bounded.
+                    text.push_str(fragment);
                 }
+                constant(Some(Value::String(text)))
             }
         };
         stack.push_checked(expr)
@@ -703,7 +722,7 @@ impl StructuralDecompiler<'_> {
                 stack.pop_count(2)?;
                 let count = usize::try_from(ins.op_arg.unwrap_or_default())
                     .map_err(|_| fail("invalid MATCH_CLASS operand"))?;
-                if count > self.instrs.len() {
+                if count > self.instrs.len() || count > MAX_PATTERN_ITEMS {
                     return Err(fail("invalid MATCH_CLASS operand"));
                 }
                 Expr::TupleExpr {
@@ -721,6 +740,9 @@ impl StructuralDecompiler<'_> {
                     } => items.len(),
                     _ => 1,
                 };
+                if count > MAX_PATTERN_ITEMS {
+                    return Err(fail("too many MATCH_KEYS elements"));
+                }
                 Expr::TupleExpr {
                     elements: (0..count)
                         .map(|index| name(format!("{PLACEHOLDER}val_{index}")))
@@ -886,11 +908,11 @@ pub(super) fn call(
 }
 
 pub(super) fn is_null_marker(expr: &Expr) -> bool {
-    matches!(expr, Expr::NameExpr { name } if name.is_empty())
+    matches!(expr, Expr::NullMarkerExpr)
 }
 
-pub(super) fn constant_elements(expr: &Expr) -> Option<Vec<Expr>> {
-    match expr {
+pub(super) fn constant_elements(expr: &Expr) -> DecodeResult<Option<Vec<Expr>>> {
+    let elements = match expr {
         Expr::ConstantExpr {
             value:
                 Some(
@@ -898,20 +920,26 @@ pub(super) fn constant_elements(expr: &Expr) -> Option<Vec<Expr>> {
                     | Value::Set(items)
                     | Value::FrozenSet(FrozenSetValue { items }),
                 ),
-        } => Some(items.iter().cloned().map(constant).collect()),
+        } => {
+            AstBudget::new().constant_elements(items)?;
+            items.iter().cloned().map(constant).collect()
+        }
         Expr::ConstantExpr {
             value: Some(Value::Bytes(bytes)),
-        } => Some(
+        } => {
+            AstBudget::new()
+                .collection_items(bytes.len(), size_of::<Expr>() + size_of::<Option<Value>>())?;
             bytes
                 .iter()
                 .map(|&b| constant(Some(Value::Integer(i32::from(b)))))
-                .collect(),
-        ),
-        _ => None,
-    }
+                .collect()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(elements))
 }
 
-fn constant_expression(value: Option<Value>) -> Expr {
+fn constant_expression(value: Option<&Value>) -> DecodeResult<Expr> {
     fn from_slice(slice: crate::model::slice_value::SliceValue) -> Expr {
         Expr::SliceExpr {
             lower: slice.start.map(|value| Box::new(constant(Some(value)))),
@@ -919,16 +947,20 @@ fn constant_expression(value: Option<Value>) -> Expr {
             step: slice.step.map(|value| Box::new(constant(Some(value)))),
         }
     }
-    match value {
-        Some(Value::Slice(slice)) => from_slice(*slice),
+    let mut budget = AstBudget::new();
+    budget.value(value, 0)?;
+    Ok(match value {
+        Some(Value::Slice(slice)) => from_slice((**slice).clone()),
         Some(Value::Tuple(items))
             if items
                 .iter()
                 .any(|item| matches!(item, Some(Value::Slice(_)))) =>
         {
+            budget.collection_items(items.len(), size_of::<Expr>())?;
             Expr::TupleExpr {
                 elements: items
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(|item| match item {
                         Some(Value::Slice(slice)) => from_slice(*slice),
                         item => constant(item),
@@ -936,8 +968,8 @@ fn constant_expression(value: Option<Value>) -> Expr {
                     .collect(),
             }
         }
-        value => constant(value),
-    }
+        value => constant(value.cloned()),
+    })
 }
 
 pub(super) fn slice_expr(start: Expr, stop: Expr, step: Option<Expr>) -> Expr {

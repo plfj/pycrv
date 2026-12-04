@@ -3,19 +3,24 @@
 use std::collections::BTreeMap;
 
 use super::instruction_execution::{call, constant_elements, is_null_marker, unary};
-use super::python_emitter::PythonEmitter;
 use super::structural_decompiler::{
     DecodeResult, MAX_DEPTH, PLACEHOLDER, StructuralDecompiler, constant, expression_name, fail,
     is_none,
 };
 use super::symbolic_stack::SymbolicStack;
-use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
+use crate::ast::ast_budget::AstBudget;
+use crate::ast::ast_nodes::{
+    ExprNode as Expr, Parameter, ParameterStars, StmtNode as Stmt, TypeParameter,
+};
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::{PythonCodeObject, PythonValue as Value};
 use crate::model::python_instruction::PythonInstruction as Instruction;
 
 type NamedValues = Vec<(String, Expr)>;
 type KeywordSequence = Vec<(Option<String>, Expr)>;
+// CPython 3.10+ packs arguments when a call would place more than this
+// many items on the stack. An explicit keyword needs two slots.
+const CALL_STACK_USE_GUIDELINE: usize = 30;
 
 #[derive(Default)]
 struct FunctionAttributes {
@@ -34,22 +39,18 @@ impl StructuralDecompiler<'_> {
         let arg = ins.op_arg.unwrap_or_default();
         let value = match ins.op_code {
             Op::KW_NAMES => {
-                let names = match &ins.arg_val {
-                    Some(Value::Tuple(items)) => items
-                        .iter()
-                        .filter_map(|item| item.as_ref().map(ToString::to_string))
-                        .collect(),
-                    _ => ins
-                        .arg_repr
-                        .as_deref()
-                        .and_then(|repr| repr.strip_prefix('(')?.strip_suffix(')'))
-                        .unwrap_or_default()
-                        .split(',')
-                        .map(|name| name.trim_matches([' ', '\'', '"']))
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
+                let Some(Value::Tuple(items)) = &ins.arg_val else {
+                    return Err(fail("KW_NAMES operand is not a tuple"));
                 };
+                let mut names = Vec::new();
+                let mut budget = AstBudget::new();
+                for item in items {
+                    let Some(Value::String(name)) = item else {
+                        return Err(fail("keyword argument name is not a string"));
+                    };
+                    budget.collection_items(1, size_of::<String>() + name.len())?;
+                    names.push(name.clone());
+                }
                 self.active_kw_names = Some(names);
                 return Ok(());
             }
@@ -58,16 +59,16 @@ impl StructuralDecompiler<'_> {
                 self.build_call(index, arg, names, stack)?
             }
             Op::LEGACY_CALL_FUNCTION_KW => {
-                let names = sequence(stack.pop()?)
+                let names = sequence(stack.pop()?)?
                     .unwrap_or_default()
-                    .iter()
-                    .filter_map(|item| match item {
+                    .into_iter()
+                    .map(|item| match item {
                         Expr::ConstantExpr {
                             value: Some(Value::String(name)),
-                        } => Some(name.clone()),
-                        _ => None,
+                        } => Ok(name),
+                        _ => Err(fail("keyword argument name is not a string")),
                     })
-                    .collect();
+                    .collect::<DecodeResult<_>>()?;
                 self.build_call(index, arg, names, stack)?
             }
             Op::CALL_FUNCTION_EX => self.build_unpacked_call(arg, stack)?,
@@ -179,38 +180,46 @@ impl StructuralDecompiler<'_> {
         } else {
             None
         };
-        let args = stack.pop()?;
+        let (args, load_index) = stack.pop_with_load_index()?;
         let function = Box::new(pop_callable(stack)?);
-        let mut arguments = match args {
-            Expr::TupleExpr { elements } => elements,
+        let keyword_sequence = match mapping {
+            Some(Expr::KeywordMappingExpr { entries }) => Some(unpack_keywords(entries)?),
+            // On 3.9+, an unmerged map contains explicit keywords. Earlier
+            // compilers can use the same map directly for a sole ** argument.
+            Some(Expr::DictExpr { entries }) if self.version >= (3, 9) => {
+                Some(unpack_keywords(entries)?)
+            }
+            Some(mapping) => Some(vec![(None, mapping)]),
+            None => None,
+        };
+        let can_omit_positional_splat = keyword_sequence.as_ref().is_some_and(|keywords| {
+            keywords.iter().any(|(name, _)| name.is_none())
+                || (self.version >= (3, 10) && keywords.len() > CALL_STACK_USE_GUIDELINE / 2)
+        });
+        let arguments = match args {
+            Expr::TupleExpr { elements } if !elements.is_empty() || can_omit_positional_splat => {
+                elements
+            }
             Expr::ConstantExpr {
                 value: Some(Value::Tuple(ref items)),
             } if items.is_empty()
-                && matches!(self.code.constants.last(), Some(Some(Value::Tuple(last))) if last.is_empty()) =>
+                && can_omit_positional_splat
+                && load_index.is_some_and(|index| {
+                    self.compiler_artifacts
+                        .is_implicit_empty_tuple(index, self.version)
+                }) =>
             {
                 Vec::new()
             }
+            // Preserve an empty splat if omitting it would compile to CALL.
             args => vec![Expr::StarredExpr {
                 value: Box::new(args),
             }],
         };
-        let (keyword_arguments, keyword_sequence) = match mapping {
-            Some(Expr::DictExpr { entries }) if entries.iter().any(|(key, _)| key.is_none()) => {
-                let (args, sequence) = unpack_keywords(entries)?;
-                (args, Some(sequence))
-            }
-            Some(mapping) => {
-                arguments.push(Expr::DoubleStarredExpr {
-                    value: Box::new(mapping),
-                });
-                (Vec::new(), None)
-            }
-            None => (Vec::new(), None),
-        };
         Ok(Expr::CallExpr {
             function,
             arguments,
-            keyword_arguments,
+            keyword_arguments: Vec::new(),
             keyword_sequence,
         })
     }
@@ -238,6 +247,7 @@ impl StructuralDecompiler<'_> {
         }
         let mut child = StructuralDecompiler::new(&code);
         child.depth = self.depth;
+        child.private_scope = child.private_scope.or(self.private_scope);
         let mut body = child.decompile()?;
         let (parameters, return_type) = attributes.parameter_list(&code)?;
         if code.name == "<lambda>" {
@@ -291,24 +301,18 @@ impl StructuralDecompiler<'_> {
                 value => value,
             },
             7..=9 => {
-                let prefix = match arg {
-                    8 => "**",
-                    9 => "*",
-                    _ => "",
+                let name =
+                    expression_name(&value).ok_or_else(|| fail("invalid type parameter name"))?;
+                let stars = match arg {
+                    8 => ParameterStars::Two,
+                    9 => ParameterStars::One,
+                    _ => ParameterStars::None,
                 };
-                self.remember_type_param(format!("{prefix}{}", expression_text(&value)?));
+                self.remember_type_param(name, stars, None)?;
                 value
             }
             10 => {
-                let type_params = match value {
-                    Expr::TupleExpr { elements } => elements
-                        .iter()
-                        .filter_map(expression_name)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    _ => Vec::new(),
-                };
+                let type_params = self.resolve_type_params(&value)?;
                 Expr::GenericBaseExpr {
                     type_params: if type_params.is_empty() {
                         self.type_params.clone()
@@ -335,7 +339,7 @@ impl StructuralDecompiler<'_> {
                     .ok_or_else(|| fail("malformed PEP 695 type alias body"))?;
                 Expr::TypeAliasExpr {
                     name,
-                    type_params: self.resolve_type_params(params),
+                    type_params: self.resolve_type_params(params)?,
                     value: Box::new(value),
                 }
             }
@@ -359,7 +363,7 @@ impl StructuralDecompiler<'_> {
             } else {
                 &second
             };
-            let resolved = self.resolve_type_params(params);
+            let resolved = self.resolve_type_params(params)?;
             let mut function = if matches!(second, Expr::FunctionExpr { .. }) {
                 second
             } else {
@@ -370,49 +374,51 @@ impl StructuralDecompiler<'_> {
             }
             stack.push_checked(function)?;
         } else {
-            let name = expression_text(&second)?;
+            let name =
+                expression_name(&second).ok_or_else(|| fail("invalid type parameter name"))?;
             let bound = match &first {
                 Expr::FunctionExpr { body, .. } => first_return(body),
                 expr => Some(expr),
             };
-            let parameter = if let Some(bound) = bound {
-                format!("{name}: {}", PythonEmitter::emit_expr(bound)?)
-            } else {
-                name
-            };
-            self.remember_type_param(parameter);
+            self.remember_type_param(name, ParameterStars::None, bound)?;
             stack.push_checked(second)?;
         }
         Ok(())
     }
 
-    fn remember_type_param(&mut self, name: String) {
-        if !name.is_empty() && !self.type_params.contains(&name) {
-            self.type_params.push(name);
+    fn remember_type_param(
+        &mut self,
+        name: &str,
+        stars: ParameterStars,
+        bound: Option<&Expr>,
+    ) -> DecodeResult<()> {
+        if !self.type_params.iter().any(|param| param.name == name) {
+            self.type_param_budget.type_parameter(name, bound, 0)?;
+            self.type_params.push(TypeParameter {
+                name: name.to_owned(),
+                stars,
+                bound: bound.cloned().map(Box::new),
+            });
         }
+        Ok(())
     }
 
-    fn resolve_type_params(&self, params: &Expr) -> Vec<String> {
+    fn resolve_type_params(&self, params: &Expr) -> DecodeResult<Vec<TypeParameter>> {
         let Expr::TupleExpr { elements } = params else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        elements
-            .iter()
-            .filter_map(expression_name)
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                self.type_params
-                    .iter()
-                    .find(|param| {
-                        let param = param.trim_start_matches('*');
-                        param == name
-                            || param
-                                .strip_prefix(name)
-                                .is_some_and(|suffix| suffix.starts_with([':', ' ']))
-                    })
-                    .map_or_else(|| name.to_owned(), String::clone)
-            })
-            .collect()
+        let mut budget = AstBudget::new();
+        let mut resolved = Vec::new();
+        for name in elements.iter().filter_map(expression_name) {
+            let parameter = self.type_params.iter().find(|param| param.name == name);
+            budget.type_parameter(name, parameter.and_then(|param| param.bound.as_deref()), 0)?;
+            resolved.push(parameter.cloned().unwrap_or_else(|| TypeParameter {
+                name: name.to_owned(),
+                stars: ParameterStars::None,
+                bound: None,
+            }));
+        }
+        Ok(resolved)
     }
 }
 
@@ -422,7 +428,7 @@ impl FunctionAttributes {
             stack.pop()?;
         }
         let annotations = if flags & 4 != 0 && stack.count() > 0 {
-            annotation_pairs(stack.pop()?).into_iter().collect()
+            annotation_pairs(stack.pop()?)?.into_iter().collect()
         } else {
             BTreeMap::new()
         };
@@ -432,7 +438,7 @@ impl FunctionAttributes {
             BTreeMap::new()
         };
         let defaults = if flags & 1 != 0 && stack.count() > 0 {
-            sequence(stack.pop()?).unwrap_or_default()
+            sequence(stack.pop()?)?.unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -446,74 +452,89 @@ impl FunctionAttributes {
     fn parameter_list(
         &self,
         code: &PythonCodeObject,
-    ) -> DecodeResult<(Vec<String>, Option<String>)> {
+    ) -> DecodeResult<(Vec<Parameter>, Option<Box<Expr>>)> {
         let count = usize::try_from(code.arg_count)
             .map_err(|_| fail("invalid positional argument count"))?;
         let pos_only = usize::try_from(code.pos_only_arg_count)
             .map_err(|_| fail("invalid positional-only argument count"))?;
         let kw_only = usize::try_from(code.kw_only_arg_count)
             .map_err(|_| fail("invalid keyword-only argument count"))?;
-        let Some(varargs_index) = count
-            .checked_add(kw_only)
-            .filter(|&count| count <= code.var_names.len())
-        else {
-            return Err(fail("parameter count exceeds local variable count"));
-        };
+        let has_varargs = code.flags & 4 != 0;
+        let has_varkwargs = code.flags & 8 != 0;
         if pos_only > count {
             return Err(fail(
                 "positional-only count exceeds positional argument count",
             ));
         }
+        let invalid_count = || fail("parameter count exceeds local variable count");
+        let (positional, remaining) = code
+            .var_names
+            .split_at_checked(count)
+            .ok_or_else(invalid_count)?;
+        let (keyword_only, variadic) = remaining
+            .split_at_checked(kw_only)
+            .ok_or_else(invalid_count)?;
+        let mut variadic = variadic.iter();
+        let varargs = has_varargs
+            .then(|| variadic.next().ok_or_else(invalid_count))
+            .transpose()?;
+        let varkwargs = has_varkwargs
+            .then(|| variadic.next().ok_or_else(invalid_count))
+            .transpose()?;
+        let mut budget = AstBudget::new();
+        budget.collection_items(
+            usize::from(pos_only > 0) + usize::from(!has_varargs && kw_only > 0),
+            size_of::<Parameter>(),
+        )?;
         let mut parameters = Vec::new();
         let first_default = count.saturating_sub(self.defaults.len());
-        for (i, name) in code.var_names.iter().take(count).enumerate() {
+        for (i, name) in positional.iter().enumerate() {
             let default = i
                 .checked_sub(first_default)
                 .and_then(|i| self.defaults.get(i));
-            parameters.push(self.parameter(name, "", default)?);
+            parameters.push(self.parameter(name, ParameterStars::None, default, &mut budget)?);
             if i + 1 == pos_only {
-                parameters.push("/".to_owned());
+                parameters.push(Parameter::PositionalOnlySeparator);
             }
         }
-        let varargs = code
-            .var_names
-            .get(varargs_index)
-            .filter(|_| code.flags & 4 != 0);
         if let Some(name) = varargs {
-            parameters.push(self.parameter(name, "*", None)?);
+            parameters.push(self.parameter(name, ParameterStars::One, None, &mut budget)?);
         } else if kw_only > 0 {
-            parameters.push("*".to_owned());
+            parameters.push(Parameter::KeywordOnlySeparator);
         }
-        for name in code.var_names.iter().skip(count).take(kw_only) {
-            parameters.push(self.parameter(name, "", self.kwdefaults.get(name))?);
+        for name in keyword_only {
+            parameters.push(self.parameter(
+                name,
+                ParameterStars::None,
+                self.kwdefaults.get(name),
+                &mut budget,
+            )?);
         }
-        if let Some(name) = code
-            .var_names
-            .get(varargs_index + usize::from(varargs.is_some()))
-            .filter(|_| code.flags & 8 != 0)
-        {
-            parameters.push(self.parameter(name, "**", None)?);
+        if let Some(name) = varkwargs {
+            parameters.push(self.parameter(name, ParameterStars::Two, None, &mut budget)?);
         }
-        let return_type = self
-            .annotations
-            .get("return")
-            .map(PythonEmitter::emit_expr)
-            .transpose()?;
-        Ok((parameters, return_type))
+        let return_type = self.annotations.get("return");
+        if let Some(annotation) = return_type {
+            budget.expression(annotation)?;
+        }
+        Ok((parameters, return_type.cloned().map(Box::new)))
     }
 
-    fn parameter(&self, name: &str, prefix: &str, default: Option<&Expr>) -> DecodeResult<String> {
-        let mut parameter = format!("{prefix}{name}");
+    fn parameter(
+        &self,
+        name: &str,
+        stars: ParameterStars,
+        default: Option<&Expr>,
+        budget: &mut AstBudget,
+    ) -> DecodeResult<Parameter> {
         let annotation = self.annotations.get(name);
-        if let Some(annotation) = annotation {
-            parameter.push_str(": ");
-            parameter.push_str(&PythonEmitter::emit_expr(annotation)?);
-        }
-        if let Some(default) = default {
-            parameter.push_str(if annotation.is_some() { " = " } else { "=" });
-            parameter.push_str(&PythonEmitter::emit_expr(default)?);
-        }
-        Ok(parameter)
+        budget.parameter(name, annotation, default, 0)?;
+        Ok(Parameter::Named {
+            name: name.to_owned(),
+            stars,
+            annotation: annotation.cloned().map(Box::new),
+            default: default.cloned().map(Box::new),
+        })
     }
 }
 
@@ -528,19 +549,18 @@ fn pop_callable(stack: &mut SymbolicStack) -> DecodeResult<Expr> {
     Ok(function)
 }
 
-fn unpack_keywords(
-    entries: Vec<(Option<Expr>, Expr)>,
-) -> DecodeResult<(NamedValues, KeywordSequence)> {
-    let mut arguments = Vec::new();
-    let mut sequence = Vec::new();
-    for (key, value) in entries {
-        let key = key.as_ref().map(expression_text).transpose()?;
-        if let Some(key) = &key {
-            arguments.push((key.clone(), value.clone()));
-        }
-        sequence.push((key, value));
-    }
-    Ok((arguments, sequence))
+fn unpack_keywords(entries: Vec<(Option<Expr>, Expr)>) -> DecodeResult<KeywordSequence> {
+    // The symbolic stack already charged for these values and their keys.
+    entries
+        .into_iter()
+        .map(|(key, value)| match key {
+            Some(Expr::ConstantExpr {
+                value: Some(Value::String(name)),
+            }) => Ok((Some(name), value)),
+            Some(_) => Err(fail("keyword argument name is not a string")),
+            None => Ok((None, value)),
+        })
+        .collect()
 }
 
 fn is_code_value(expr: &Expr) -> bool {
@@ -572,7 +592,7 @@ fn decorate(mut value: Expr, decorator: Expr) -> Expr {
 fn build_class(
     arguments: Vec<Expr>,
     keywords: NamedValues,
-    type_params: &[String],
+    type_params: &[TypeParameter],
     version: (u32, u32),
 ) -> DecodeResult<Expr> {
     let mut arguments = arguments.into_iter();
@@ -631,19 +651,21 @@ fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) {
     let mut has_class_dict = false;
     if prologue == metadata.len() {
         let mut end = start + prologue;
-        for (target, value) in [
-            ("__type_params__", ".type_params"),
-            ("__classdict__", "locals()"),
-        ] {
-            if body
-                .get(end)
-                .and_then(|stmt| class_assignment(stmt, target))
-                .and_then(expression_name)
-                == Some(value)
-            {
-                has_class_dict |= target == "__classdict__";
-                end += 1;
-            }
+        if body
+            .get(end)
+            .and_then(|stmt| class_assignment(stmt, "__type_params__"))
+            .and_then(expression_name)
+            == Some(".type_params")
+        {
+            end += 1;
+        }
+        if body
+            .get(end)
+            .and_then(|stmt| class_assignment(stmt, "__classdict__"))
+            .is_some_and(is_locals_call)
+        {
+            has_class_dict = true;
+            end += 1;
         }
         body.drain(start..end);
     }
@@ -680,6 +702,12 @@ fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) {
     }
 }
 
+fn is_locals_call(value: &Expr) -> bool {
+    matches!(value, Expr::CallExpr { function, arguments, keyword_arguments, keyword_sequence: None }
+        if matches!(function.as_ref(), Expr::NameExpr { name } if name == "locals")
+            && arguments.is_empty() && keyword_arguments.is_empty())
+}
+
 fn class_assignment<'a>(statement: &'a Stmt, key: &str) -> Option<&'a Expr> {
     match statement {
         Stmt::AssignStmt { targets, value } if matches!(targets.as_slice(), [target] if expression_name(target) == Some(key)) => {
@@ -702,16 +730,9 @@ fn first_return(body: &[Stmt]) -> Option<&Expr> {
     })
 }
 
-fn expression_text(expr: &Expr) -> DecodeResult<String> {
-    expression_name(expr).map_or_else(
-        || PythonEmitter::emit_expr(expr),
-        |name| Ok(name.to_owned()),
-    )
-}
-
-fn sequence(value: Expr) -> Option<Vec<Expr>> {
+fn sequence(value: Expr) -> DecodeResult<Option<Vec<Expr>>> {
     if let Expr::TupleExpr { elements } = value {
-        Some(elements)
+        Ok(Some(elements))
     } else {
         constant_elements(&value)
     }
@@ -727,11 +748,11 @@ fn dict_pairs(value: Expr) -> NamedValues {
         .collect()
 }
 
-fn annotation_pairs(value: Expr) -> NamedValues {
+fn annotation_pairs(value: Expr) -> DecodeResult<NamedValues> {
     if matches!(value, Expr::DictExpr { .. }) {
-        return dict_pairs(value);
+        return Ok(dict_pairs(value));
     }
-    let mut items = sequence(value).unwrap_or_default().into_iter();
+    let mut items = sequence(value)?.unwrap_or_default().into_iter();
     let mut pairs = Vec::new();
     while let Some(key) = items.next() {
         let Some(value) = items.next() else {
@@ -741,7 +762,7 @@ fn annotation_pairs(value: Expr) -> NamedValues {
             pairs.push((key.to_owned(), value));
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<Expr> {
@@ -754,7 +775,7 @@ fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<
             ..
         } => match kind {
             1 => apply_positional_defaults(parameters, value)?,
-            2 => apply_keyword_defaults(parameters, value)?,
+            2 => apply_keyword_defaults(parameters, value),
             4 => apply_annotations(parameters, return_type, value)?,
             16 => {
                 if let Expr::FunctionExpr { body, .. } = value {
@@ -776,7 +797,7 @@ fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<
         },
         Expr::LambdaExpr { parameters, .. } => match kind {
             1 => apply_positional_defaults(parameters, value)?,
-            2 => apply_keyword_defaults(parameters, value)?,
+            2 => apply_keyword_defaults(parameters, value),
             _ => {}
         },
         _ => {}
@@ -784,70 +805,59 @@ fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<
     Ok(function)
 }
 
-fn apply_positional_defaults(parameters: &mut [String], value: Expr) -> DecodeResult<()> {
+fn apply_positional_defaults(parameters: &mut [Parameter], value: Expr) -> DecodeResult<()> {
     let values = match value {
         Expr::TupleExpr { elements } => elements,
-        value => constant_elements(&value).unwrap_or_else(|| vec![value]),
+        value => constant_elements(&value)?.unwrap_or_else(|| vec![value]),
     };
+    AstBudget::new().collection_items(parameters.len(), size_of::<&mut Option<Box<Expr>>>())?;
     let mut positions: Vec<_> = parameters
         .iter_mut()
-        .take_while(|p| !p.starts_with('*'))
-        .filter(|p| p.as_str() != "/")
+        .map_while(|parameter| match parameter {
+            Parameter::Named {
+                stars: ParameterStars::None,
+                default,
+                ..
+            } => Some(Some(default)),
+            Parameter::PositionalOnlySeparator => Some(None),
+            _ => None,
+        })
+        .flatten()
         .collect();
     let start = positions.len().saturating_sub(values.len());
-    for (parameter, default) in positions.drain(start..).zip(values) {
-        if !parameter.contains('=') {
-            parameter.push('=');
-            parameter.push_str(&PythonEmitter::emit_expr(&default)?);
+    for (default, value) in positions.drain(start..).zip(values) {
+        if default.is_none() {
+            *default = Some(Box::new(value));
         }
     }
     Ok(())
 }
 
-fn apply_keyword_defaults(parameters: &mut [String], value: Expr) -> DecodeResult<()> {
+fn apply_keyword_defaults(parameters: &mut [Parameter], value: Expr) {
     for (name, value) in dict_pairs(value) {
-        if let Some(parameter) = parameters
-            .iter_mut()
-            .find(|parameter| base_name(parameter) == name && !parameter.contains('='))
-        {
-            parameter.push('=');
-            parameter.push_str(&PythonEmitter::emit_expr(&value)?);
+        if let Some(Parameter::Named { default, .. }) = parameters.iter_mut().find(|parameter| {
+            matches!(parameter, Parameter::Named { name: param, stars: ParameterStars::None, default: None, .. } if *param == name)
+        }) {
+            *default = Some(Box::new(value));
         }
     }
-    Ok(())
 }
 
 fn apply_annotations(
-    parameters: &mut [String],
-    return_type: &mut Option<String>,
+    parameters: &mut [Parameter],
+    return_type: &mut Option<Box<Expr>>,
     value: Expr,
 ) -> DecodeResult<()> {
-    for (name, value) in annotation_pairs(value) {
+    for (name, value) in annotation_pairs(value)? {
         if name == "return" {
-            *return_type = Some(PythonEmitter::emit_expr(&value)?);
-        } else if let Some(parameter) = parameters
-            .iter_mut()
-            .find(|parameter| base_name(parameter) == name && !parameter.contains(':'))
-        {
-            let rendered = PythonEmitter::emit_expr(&value)?;
-            if let Some((name, default)) = parameter.split_once('=') {
-                *parameter = format!("{name}: {rendered} = {default}");
-            } else {
-                parameter.push_str(": ");
-                parameter.push_str(&rendered);
-            }
+            *return_type = Some(Box::new(value));
+        } else if let Some(Parameter::Named { annotation, .. }) = parameters.iter_mut().find(|parameter| {
+            matches!(parameter, Parameter::Named { name: param, annotation: None, .. } if *param == name)
+        }) {
+            *annotation = Some(Box::new(value));
         }
     }
     Ok(())
-}
-
-fn base_name(parameter: &str) -> &str {
-    parameter
-        .split([':', '='])
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches('*')
 }
 
 fn statements_to_expression(mut statements: Vec<Stmt>, depth: usize) -> DecodeResult<Expr> {

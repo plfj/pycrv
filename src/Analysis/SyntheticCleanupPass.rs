@@ -13,14 +13,13 @@ impl SyntheticCleanupPass {
     }
 
     fn clean_statements_at(
-        statements: Vec<StmtNode>,
+        mut statements: Vec<StmtNode>,
         depth: usize,
     ) -> Result<Vec<StmtNode>, FailFastException> {
-        let mut result = Vec::with_capacity(statements.len());
-        for stmt in statements {
-            result.push(Self::clean_statement_at(stmt, depth)?);
+        for stmt in &mut statements {
+            *stmt = Self::clean_statement_at(std::mem::replace(stmt, StmtNode::PassStmt), depth)?;
         }
-        Ok(result)
+        Ok(statements)
     }
 
     /// Cleans nested bodies of a single statement.
@@ -263,15 +262,9 @@ impl SyntheticCleanupPass {
         statements: Vec<StmtNode>,
         depth: usize,
     ) -> Result<Vec<StmtNode>, FailFastException> {
-        let cleaned = Self::clean_statements_at(statements, depth)?;
-        let mut result = Vec::with_capacity(cleaned.len());
-        for stmt in cleaned {
-            if Self::is_synthetic_class_statement(&stmt) {
-                continue;
-            }
-            result.push(stmt);
-        }
-        Ok(result)
+        let mut cleaned = Self::clean_statements_at(statements, depth)?;
+        cleaned.retain(|stmt| !Self::is_synthetic_class_statement(stmt));
+        Ok(cleaned)
     }
 
     fn is_synthetic_class_statement(stmt: &StmtNode) -> bool {

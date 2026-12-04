@@ -1,7 +1,8 @@
 //! Bounds for ASTs assembled from bytecode before they can be cloned or emitted.
 
 use super::ast_nodes::{
-    ComprehensionClause, ExprNode as Expr, PatternNode as Pattern, StmtNode as Stmt,
+    ComprehensionClause, ExceptClause, ExprNode as Expr, MatchCase, Parameter,
+    PatternNode as Pattern, StmtNode as Stmt, TypeParameter,
 };
 use crate::model::fail_fast_exception::FailFastException;
 use crate::model::python_code_object::PythonValue;
@@ -22,7 +23,7 @@ impl AstBudget {
 
     pub(crate) fn expression_size(expr: &Expr) -> Result<usize, FailFastException> {
         let mut budget = Self::new();
-        budget.expr(expr, 0)?;
+        budget.expression(expr)?;
         Ok(MAX_AST_BYTES - budget.remaining)
     }
 
@@ -43,6 +44,10 @@ impl AstBudget {
 
     pub(crate) fn statements(&mut self, body: &[Stmt]) -> Result<(), FailFastException> {
         self.body(body, 0)
+    }
+
+    pub(crate) fn expression(&mut self, expr: &Expr) -> Result<(), FailFastException> {
+        self.expr(expr, 0)
     }
 
     fn body(&mut self, body: &[Stmt], depth: usize) -> Result<(), FailFastException> {
@@ -70,6 +75,78 @@ impl AstBudget {
         Ok(())
     }
 
+    fn parameters(
+        &mut self,
+        parameters: &[Parameter],
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        for parameter in parameters {
+            match parameter {
+                Parameter::Named {
+                    name,
+                    annotation,
+                    default,
+                    ..
+                } => {
+                    self.parameter(name, annotation.as_deref(), default.as_deref(), depth)?;
+                }
+                _ => self.charge(size_of::<Parameter>())?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parameter(
+        &mut self,
+        name: &str,
+        annotation: Option<&Expr>,
+        default: Option<&Expr>,
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        self.charge(size_of::<Parameter>() + name.len())?;
+        self.expressions(annotation.into_iter().chain(default), depth)
+    }
+
+    fn type_parameters(
+        &mut self,
+        parameters: &[TypeParameter],
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        for parameter in parameters {
+            self.type_parameter(&parameter.name, parameter.bound.as_deref(), depth)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn type_parameter(
+        &mut self,
+        name: &str,
+        bound: Option<&Expr>,
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        self.charge(size_of::<TypeParameter>() + name.len())?;
+        self.expressions(bound, depth)
+    }
+
+    pub(crate) fn collection_items(
+        &mut self,
+        items: usize,
+        item_size: usize,
+    ) -> Result<(), FailFastException> {
+        self.charge(items.checked_mul(item_size).ok_or_else(size_error)?)
+    }
+
+    pub(crate) fn constant_elements(
+        &mut self,
+        values: &[Option<PythonValue>],
+    ) -> Result<(), FailFastException> {
+        self.collection_items(values.len(), size_of::<Expr>())?;
+        for value in values {
+            self.value(value.as_ref(), 1)?;
+        }
+        Ok(())
+    }
+
     fn comprehension<'a>(
         &mut self,
         values: impl IntoIterator<Item = &'a Expr>,
@@ -77,9 +154,43 @@ impl AstBudget {
         depth: usize,
     ) -> Result<(), FailFastException> {
         self.expressions(values, depth)?;
+        self.collection_items(clauses.len(), size_of::<ComprehensionClause>())?;
         for clause in clauses {
             self.expressions([&clause.target, &clause.iterator], depth)?;
             self.expressions(&clause.filters, depth)?;
+        }
+        Ok(())
+    }
+
+    fn call_keywords(
+        &mut self,
+        named: &[(String, Expr)],
+        sequence: &[(Option<String>, Expr)],
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        for (name, value) in named {
+            self.charge(size_of::<String>() + name.len())?;
+            self.expr(value, depth)?;
+        }
+        for (name, value) in sequence {
+            self.charge(size_of::<Option<String>>() + name.as_ref().map_or(0, String::len))?;
+            self.expr(value, depth)?;
+        }
+        Ok(())
+    }
+
+    fn mapping(
+        &mut self,
+        entries: &[(Option<Expr>, Expr)],
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        for (key, value) in entries {
+            if let Some(key) = key {
+                self.expr(key, depth)?;
+            } else {
+                self.charge(size_of::<Option<Expr>>())?;
+            }
+            self.expr(value, depth)?;
         }
         Ok(())
     }
@@ -146,15 +257,11 @@ impl AstBudget {
             } => {
                 self.expr(function, next)?;
                 self.expressions(arguments, next)?;
-                for (name, value) in keyword_arguments {
-                    self.charge(name.len())?;
-                    self.expr(value, next)?;
-                }
-                for (name, value) in keyword_sequence.iter().flatten() {
-                    self.charge(name.as_ref().map_or(0, String::len))?;
-                    self.expr(value, next)?;
-                }
-                Ok(())
+                self.call_keywords(
+                    keyword_arguments,
+                    keyword_sequence.as_deref().unwrap_or_default(),
+                    next,
+                )
             }
             Expr::SliceExpr { lower, upper, step } => self.expressions(
                 [lower.as_deref(), upper.as_deref(), step.as_deref()]
@@ -162,12 +269,9 @@ impl AstBudget {
                     .flatten(),
                 next,
             ),
-            Expr::DictExpr { entries } => self.expressions(
-                entries
-                    .iter()
-                    .flat_map(|(key, value)| key.iter().chain([value])),
-                next,
-            ),
+            Expr::DictExpr { entries } | Expr::KeywordMappingExpr { entries } => {
+                self.mapping(entries, next)
+            }
             Expr::ListCompExpr { element, clauses }
             | Expr::SetCompExpr { element, clauses }
             | Expr::GeneratorExpr { element, clauses } => {
@@ -180,13 +284,16 @@ impl AstBudget {
             } => self.comprehension([value.as_ref(), key.as_ref()], clauses, next),
             Expr::YieldExpr { value } => self.expressions(value.as_deref(), next),
             Expr::FormattedValueExpr {
-                value, format_spec, ..
+                value,
+                conversion,
+                format_spec,
             } => {
+                self.charge(conversion.as_ref().map_or(0, String::len))?;
                 self.expr(value, next)?;
                 self.expressions(format_spec.as_deref(), next)
             }
             Expr::LambdaExpr { parameters, body } => {
-                self.strings(parameters)?;
+                self.parameters(parameters, next)?;
                 self.expr(body, next)
             }
             Expr::FunctionExpr {
@@ -198,9 +305,10 @@ impl AstBudget {
                 return_type,
                 ..
             } => {
-                self.charge(name.len() + return_type.as_ref().map_or(0, String::len))?;
-                self.strings(parameters)?;
-                self.strings(type_params.as_deref().unwrap_or_default())?;
+                self.charge(name.len())?;
+                self.parameters(parameters, next)?;
+                self.type_parameters(type_params.as_deref().unwrap_or_default(), next)?;
+                self.expressions(return_type.as_deref(), next)?;
                 self.expressions(decorators.iter().flatten(), next)?;
                 self.body(body, next)
             }
@@ -213,7 +321,7 @@ impl AstBudget {
                 type_params,
             } => {
                 self.charge(name.len())?;
-                self.strings(type_params.as_deref().unwrap_or_default())?;
+                self.type_parameters(type_params.as_deref().unwrap_or_default(), next)?;
                 self.expressions(bases, next)?;
                 self.expressions(decorators.iter().flatten(), next)?;
                 for (name, value) in keywords {
@@ -228,11 +336,11 @@ impl AstBudget {
                 value,
             } => {
                 self.charge(name.len())?;
-                self.strings(type_params)?;
+                self.type_parameters(type_params, next)?;
                 self.expr(value, next)
             }
-            Expr::GenericBaseExpr { type_params } => self.strings(type_params),
-            Expr::AssertionErrorExpr => Ok(()),
+            Expr::GenericBaseExpr { type_params } => self.type_parameters(type_params, next),
+            Expr::NullMarkerExpr | Expr::AssertionErrorExpr => Ok(()),
         }
     }
 
@@ -247,7 +355,7 @@ impl AstBudget {
                 value,
             } => {
                 self.charge(name.len())?;
-                self.strings(type_params)?;
+                self.type_parameters(type_params, next)?;
                 self.expr(value, next)
             }
             Stmt::AssignStmt { targets, value } => {
@@ -299,6 +407,7 @@ impl AstBudget {
                 finally_body,
             } => {
                 self.body(body, next)?;
+                self.collection_items(handlers.len(), size_of::<ExceptClause>())?;
                 for handler in handlers {
                     self.charge(handler.variable_name.as_ref().map_or(0, String::len))?;
                     self.expressions(handler.exception_type.as_ref(), next)?;
@@ -326,9 +435,10 @@ impl AstBudget {
                 return_type,
                 ..
             } => {
-                self.charge(name.len() + return_type.as_ref().map_or(0, String::len))?;
-                self.strings(parameters)?;
-                self.strings(type_params.as_deref().unwrap_or_default())?;
+                self.charge(name.len())?;
+                self.parameters(parameters, next)?;
+                self.type_parameters(type_params.as_deref().unwrap_or_default(), next)?;
+                self.expressions(return_type.as_deref(), next)?;
                 self.expressions(decorators.iter().flatten(), next)?;
                 self.body(body, next)
             }
@@ -341,7 +451,7 @@ impl AstBudget {
                 type_params,
             } => {
                 self.charge(name.len())?;
-                self.strings(type_params.as_deref().unwrap_or_default())?;
+                self.type_parameters(type_params.as_deref().unwrap_or_default(), next)?;
                 self.expressions(bases, next)?;
                 for (name, value) in keywords {
                     self.charge(name.len())?;
@@ -360,9 +470,7 @@ impl AstBudget {
             Stmt::MatchStmt { subject, cases } => {
                 self.expr(subject, next)?;
                 for case in cases {
-                    self.pattern(&case.pattern, next)?;
-                    self.expressions(case.guard.as_ref(), next)?;
-                    self.body(&case.body, next)?;
+                    self.match_case(case, next)?;
                 }
                 Ok(())
             }
@@ -385,6 +493,17 @@ impl AstBudget {
             }
             Stmt::BreakStmt | Stmt::ContinueStmt | Stmt::PassStmt => Ok(()),
         }
+    }
+
+    pub(crate) fn match_case(
+        &mut self,
+        case: &MatchCase,
+        depth: usize,
+    ) -> Result<(), FailFastException> {
+        self.node::<MatchCase>(depth)?;
+        self.pattern(&case.pattern, depth)?;
+        self.expressions(case.guard.as_ref(), depth)?;
+        self.body(&case.body, depth)
     }
 
     fn pattern(&mut self, pattern: &Pattern, depth: usize) -> Result<(), FailFastException> {
@@ -427,7 +546,7 @@ impl AstBudget {
         Ok(())
     }
 
-    fn value(
+    pub(crate) fn value(
         &mut self,
         value: Option<&PythonValue>,
         depth: usize,

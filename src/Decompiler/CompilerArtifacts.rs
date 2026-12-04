@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::instruction_execution::{binary, call};
+use super::python_emitter::PythonEmitter;
 use super::structural_decompiler::{
-    DecodeResult, MAX_DEPTH, PLACEHOLDER, StructuralDecompiler, constant, name, strip_null,
+    DecodeResult, MAX_DEPTH, StructuralDecompiler, constant, name, strip_null,
 };
+use crate::ast::ast_budget::AstBudget;
 use crate::ast::ast_nodes::{ExceptClause, ExprNode as Expr, StmtNode as Stmt};
 use crate::model::frozen_set_value::FrozenSetValue;
 use crate::model::op_codes::OpCodes as Op;
@@ -14,9 +16,11 @@ use crate::model::python_code_object::{PythonCodeObject, PythonValue as Value};
 use crate::model::python_instruction::PythonInstruction;
 use crate::verification::bytecode_comparer::{BytecodeComparer, ConstantKey};
 
+#[derive(Default)]
 pub(super) struct CompilerArtifacts {
     used_constants: BTreeSet<usize>,
     folded_constants: BTreeMap<usize, Expr>,
+    explicit_empty_tuple_from: Option<usize>,
 }
 
 #[derive(Default)]
@@ -29,7 +33,7 @@ impl DeadBranch {
     fn statement(self) -> Stmt {
         let mut body: Vec<_> = self
             .names
-            .iter()
+            .into_iter()
             .map(|ident| expression_statement(name(ident)))
             .collect();
         body.extend(self.literals.into_iter().map(|value| {
@@ -46,12 +50,12 @@ impl DeadBranch {
 }
 
 impl CompilerArtifacts {
-    pub(super) fn new(code: &PythonCodeObject, version: (u32, u32)) -> Self {
-        let mut result = Self {
-            used_constants: BTreeSet::new(),
-            folded_constants: BTreeMap::new(),
-        };
+    pub(super) fn build(code: &PythonCodeObject, version: (u32, u32)) -> DecodeResult<Self> {
+        // Reconstructing constant order can require two index tables at once.
+        AstBudget::new().collection_items(code.constants.len(), 2 * size_of::<Option<usize>>())?;
+        let mut result = Self::default();
         let mut first_loads = vec![None; code.constants.len()];
+        let orders_empty_tuples = matches!(version, (3, 10..=13));
         for (position, instruction) in code.instructions.iter().enumerate() {
             let Some(index) = instruction.op_arg.and_then(|arg| usize::try_from(arg).ok()) else {
                 continue;
@@ -59,24 +63,43 @@ impl CompilerArtifacts {
             let Some(first) = first_loads.get_mut(index) else {
                 continue;
             };
-            match instruction.op_name.as_str() {
-                "LOAD_CONST" => {
+            let op_name = instruction.op_name.as_str();
+            if matches!(op_name, "LOAD_CONST" | "KW_NAMES" | "RETURN_CONST") {
+                result.used_constants.insert(index);
+                if orders_empty_tuples || op_name == "LOAD_CONST" {
                     first.get_or_insert(position);
-                    result.used_constants.insert(index);
                 }
-                "KW_NAMES" | "RETURN_CONST" => {
-                    result.used_constants.insert(index);
+            }
+        }
+        if orders_empty_tuples {
+            // The peephole optimizer's empty call tuple follows the constants
+            // recorded by code generation. An earlier slot can be explicit,
+            // but its first source use must follow the preceding constants.
+            let mut first_possible = 0;
+            let count = code.constants.len().saturating_sub(1);
+            for (value, position) in code.constants.iter().zip(&first_loads).take(count) {
+                if matches!(value, Some(Value::Tuple(items)) if items.is_empty()) {
+                    result.explicit_empty_tuple_from = Some(first_possible);
+                    break;
                 }
-                _ => {}
+                // A function can reserve None at slot zero and first load it
+                // in an implicit return after the whole body.
+                if let Some(position) = position.filter(|_| value.is_some()) {
+                    first_possible = first_possible.max(position + 1);
+                }
             }
         }
         if version >= (3, 14) {
-            result.recover_folds(code, &first_loads);
+            result.recover_folds(code, &first_loads)?;
         }
-        result
+        Ok(result)
     }
 
-    fn recover_folds(&mut self, code: &PythonCodeObject, first_loads: &[Option<usize>]) {
+    fn recover_folds(
+        &mut self,
+        code: &PythonCodeObject,
+        first_loads: &[Option<usize>],
+    ) -> DecodeResult<()> {
         let mut latest = None;
         let prior_loads: Vec<_> = code
             .constants
@@ -111,6 +134,7 @@ impl CompilerArtifacts {
             .and_then(Option::as_ref)
             .filter(|_| !self.used_constants.contains(&0));
         let mut literal_slots = None;
+        let mut budget = AstBudget::new();
         for (position, instruction) in code.instructions.iter().enumerate() {
             if instruction.op_code != Op::LOAD_CONST
                 || instruction.op_name == "LOAD_COMMON_CONSTANT"
@@ -130,7 +154,7 @@ impl CompilerArtifacts {
                     }
                     slots
                 });
-                if self.order_set_members(position, set, slots) {
+                if self.order_set_members(position, set, slots, &mut budget)? {
                     self.used_constants.insert(0);
                     operand = None;
                 }
@@ -146,18 +170,22 @@ impl CompilerArtifacts {
                 .and_then(|operand| fold_with_operand(operand, value))
                 .filter(|folded| !delayed || is_delayed_fold(folded))
             {
+                budget.expression(&folded)?;
                 self.folded_constants.insert(position, folded);
                 self.used_constants.insert(0);
                 operand = None;
             } else if delayed {
                 if let Some(folded) = delayed_fold(value) {
+                    budget.expression(&folded)?;
                     self.folded_constants.insert(position, folded);
                 }
             } else if integer(value) == Some(2) && delayed_true.pop_first().is_some() {
-                self.folded_constants
-                    .insert(position, fold(Value::Bool(true), "+", Value::Bool(true)));
+                let folded = fold(Value::Bool(true), "+", Value::Bool(true));
+                budget.expression(&folded)?;
+                self.folded_constants.insert(position, folded);
             }
         }
+        Ok(())
     }
 
     fn order_set_members(
@@ -165,9 +193,11 @@ impl CompilerArtifacts {
         position: usize,
         set: &FrozenSetValue,
         slots: &BTreeMap<ConstantKey<'_>, usize>,
-    ) -> bool {
+        budget: &mut AstBudget,
+    ) -> DecodeResult<bool> {
         // 3.14+ records the source literals before folding the set. Retained
         // literals (including slot zero) can anchor the original member order.
+        AstBudget::new().collection_items(set.items.len(), size_of::<(usize, &Option<Value>)>())?;
         let mut members: Vec<_> = set
             .items
             .iter()
@@ -185,6 +215,10 @@ impl CompilerArtifacts {
             .collect();
         let has_first_literal = members.iter().any(|(slot, _)| *slot == 0);
         if !members.is_sorted_by_key(|(slot, _)| *slot) {
+            budget.collection_items(1, size_of::<Expr>() + size_of::<Option<Value>>())?;
+            for item in &set.items {
+                budget.value(item.as_ref(), 1)?;
+            }
             members.sort_by_key(|(slot, _)| *slot);
             let items = members.into_iter().map(|(_, item)| item.clone()).collect();
             self.folded_constants.insert(
@@ -192,16 +226,23 @@ impl CompilerArtifacts {
                 constant(Some(Value::FrozenSet(FrozenSetValue { items }))),
             );
         }
-        has_first_literal
+        Ok(has_first_literal)
     }
 
     pub(super) fn folded_constant(&self, position: usize) -> Option<Expr> {
         self.folded_constants.get(&position).cloned()
     }
+
+    pub(super) fn is_implicit_empty_tuple(&self, position: usize, version: (u32, u32)) -> bool {
+        version >= (3, 10)
+            && self
+                .explicit_empty_tuple_from
+                .is_none_or(|first| position < first)
+    }
 }
 
 impl StructuralDecompiler<'_> {
-    pub(super) fn plan_dead_branches(&self) -> BTreeMap<usize, Stmt> {
+    pub(super) fn plan_dead_branches(&self) -> DecodeResult<BTreeMap<usize, Stmt>> {
         let mut first_uses = BTreeMap::new();
         let mut sites = Vec::new();
         for (index, ins) in self.instrs.iter().enumerate() {
@@ -219,6 +260,7 @@ impl StructuralDecompiler<'_> {
             }
         }
         let mut branches = BTreeMap::<_, DeadBranch>::new();
+        let mut budget = AstBudget::new();
         // Missing names have to appear between their neighbors' first uses. Tie
         // each synthetic suite to an instruction so nested ranges can restore it.
         let mut first_name = 0;
@@ -232,9 +274,15 @@ impl StructuralDecompiler<'_> {
         for (i, next) in uses.enumerate() {
             let Some(next) = next else { continue };
             if let Some(names) = self.code.names.get(first_name..i).filter(|names| {
-                !names.is_empty() && names.iter().all(|name| valid_identifier(name))
+                !names.is_empty() && names.iter().all(|name| PythonEmitter::is_identifier(name))
             }) {
                 if let Some(index) = dead_branch_site(&sites, earliest, next) {
+                    for name in names {
+                        budget.collection_items(
+                            1,
+                            size_of::<Stmt>() + size_of::<Expr>() + name.len(),
+                        )?;
+                    }
                     branches
                         .entry(index)
                         .or_default()
@@ -246,19 +294,20 @@ impl StructuralDecompiler<'_> {
             earliest = earliest.max(next.saturating_add(1));
         }
         if matches!(self.version, (3, 10 | 11)) {
-            self.restore_dead_branch_literals(&sites, &mut branches);
+            self.restore_dead_branch_literals(&sites, &mut branches, &mut budget)?;
         }
-        branches
+        Ok(branches
             .into_iter()
             .map(|(index, branch)| (index, branch.statement()))
-            .collect()
+            .collect())
     }
 
     fn restore_dead_branch_literals(
         &self,
         sites: &[usize],
         branches: &mut BTreeMap<usize, DeadBranch>,
-    ) {
+        budget: &mut AstBudget,
+    ) -> DecodeResult<()> {
         // 3.10 and 3.11 keep discarded literals in their compile-time order. A
         // single False slot can be shared by unrelated suites and by live code.
         let constants = &self.code.constants;
@@ -266,7 +315,7 @@ impl StructuralDecompiler<'_> {
             .iter()
             .position(|value| matches!(value, Some(Value::Bool(false))))
         else {
-            return;
+            return Ok(());
         };
         let mut first_uses = vec![None; constants.len()];
         for (index, ins) in self.instrs.iter().enumerate() {
@@ -299,12 +348,14 @@ impl StructuralDecompiler<'_> {
             }) {
                 if let Some(index) = dead_branch_site(sites, earliest, next) {
                     let branch = branches.entry(index).or_default();
-                    branch.literals.extend(
-                        values
-                            .iter()
-                            .filter(|value| !matches!(value, Some(Value::Bool(false))))
-                            .cloned(),
-                    );
+                    for value in values
+                        .iter()
+                        .filter(|value| !matches!(value, Some(Value::Bool(false))))
+                    {
+                        budget.collection_items(1, size_of::<Stmt>() + 2 * size_of::<Expr>())?;
+                        budget.value(value.as_ref(), 0)?;
+                        branch.literals.push(value.clone());
+                    }
                 }
             }
             start = slot + 1;
@@ -313,6 +364,7 @@ impl StructuralDecompiler<'_> {
                 earliest = earliest.max(next + 1);
             }
         }
+        Ok(())
     }
 
     pub(super) fn discarded_finally_literal(&self) -> DecodeResult<Option<Expr>> {
@@ -351,7 +403,7 @@ impl StructuralDecompiler<'_> {
         &self,
         body: &[Stmt],
         handlers: &[ExceptClause],
-    ) -> Vec<Stmt> {
+    ) -> DecodeResult<Vec<Stmt>> {
         let var_index = |handler: &ExceptClause| {
             let name = handler
                 .variable_name
@@ -368,20 +420,27 @@ impl StructuralDecompiler<'_> {
                 for handler in handlers {
                     collect_assigned_names(&handler.body, &mut assigned, false, 0);
                 }
-                let assignments: Vec<_> = self
+                let mut budget = AstBudget::new();
+                let assignments = self
                     .code
                     .var_names
                     .iter()
                     .take(first_handler_var)
                     .filter(|var| assigned.contains(var.as_str()))
-                    .map(|var| dead_assignment(var))
-                    .collect();
+                    .map(|var| {
+                        budget.collection_items(
+                            1,
+                            size_of::<Stmt>() + 2 * size_of::<Expr>() + var.len(),
+                        )?;
+                        Ok(dead_assignment(var))
+                    })
+                    .collect::<DecodeResult<Vec<_>>>()?;
                 if !assignments.is_empty() {
-                    return assignments;
+                    return Ok(assignments);
                 }
             }
         } else if !matches!(body.last(), Some(Stmt::BreakStmt | Stmt::ContinueStmt)) {
-            return vec![];
+            return Ok(vec![]);
         }
         for handler in handlers {
             let Some(index) = var_index(handler) else {
@@ -396,15 +455,19 @@ impl StructuralDecompiler<'_> {
                 .take(index)
                 .find(|var| assigned.contains(var.as_str()))
             {
-                return vec![dead_assignment(var)];
+                return Ok(vec![dead_assignment(var)]);
             }
         }
-        vec![]
+        Ok(vec![])
     }
 
-    pub(super) fn append_unused_name_references(&self, statements: &mut Vec<Stmt>) {
+    pub(super) fn append_unused_name_references(
+        &self,
+        statements: &mut Vec<Stmt>,
+        budget: &mut AstBudget,
+    ) -> DecodeResult<()> {
         if !always_terminates(statements, 0) {
-            return;
+            return Ok(());
         }
         let used: BTreeSet<_> = self
             .instrs
@@ -414,16 +477,20 @@ impl StructuralDecompiler<'_> {
                 _ => None,
             })
             .collect();
-        statements.extend(
-            self.code
-                .names
-                .iter()
-                .filter(|name| !name.is_empty() && !used.contains(name.as_str()))
-                .map(|value| expression_statement(name(value))),
-        );
+        for value in &self.code.names {
+            if !value.is_empty() && !used.contains(value.as_str()) {
+                budget.collection_items(1, size_of::<Stmt>() + size_of::<Expr>() + value.len())?;
+                statements.push(expression_statement(name(value)));
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn preserve_unreachable_else(&self, statements: &mut [Stmt]) {
+    pub(super) fn preserve_unreachable_else(
+        &self,
+        statements: &mut [Stmt],
+        budget: &mut AstBudget,
+    ) -> DecodeResult<()> {
         let mut unused_constants =
             self.code
                 .constants
@@ -436,18 +503,19 @@ impl StructuralDecompiler<'_> {
                     })
                 });
         let used = self.used_names();
+        AstBudget::new().collection_items(self.code.names.len(), size_of::<&String>())?;
         let unused_names: Vec<_> = self
             .code
             .names
             .iter()
-            .filter(|name| !used.contains(name.as_str()) && valid_identifier(name))
+            .filter(|name| !used.contains(name.as_str()) && PythonEmitter::is_identifier(name))
             .collect();
         let callee = unused_names.first().copied().or_else(|| {
             self.code
                 .names
                 .iter()
                 .chain(&self.code.var_names)
-                .find(|name| valid_identifier(name))
+                .find(|name| PythonEmitter::is_identifier(name))
         });
         if let Some(callee) = callee {
             preserve_else(
@@ -457,8 +525,10 @@ impl StructuralDecompiler<'_> {
                 callee,
                 matches!(self.version, (3, 10 | 11)),
                 0,
-            );
+                budget,
+            )?;
         }
+        Ok(())
     }
 
     fn used_names(&self) -> BTreeSet<&str> {
@@ -469,11 +539,16 @@ impl StructuralDecompiler<'_> {
                     Some(Value::String(value)) => Some(value.as_str()),
                     _ => None,
                 };
-                [value, instruction.arg_repr.as_deref()]
-                    .into_iter()
-                    .flatten()
+                [
+                    value,
+                    instruction
+                        .arg_repr
+                        .as_deref()
+                        .map(|text| strip_null(text).0),
+                ]
+                .into_iter()
+                .flatten()
             })
-            .map(|value| strip_null(value).0)
             .collect()
     }
 }
@@ -502,12 +577,10 @@ fn name_operand(instruction: &PythonInstruction) -> Option<&str> {
     ) {
         return None;
     }
-    let operand = match instruction.arg_val.as_ref() {
-        Some(Value::String(value)) => value,
-        _ => instruction.arg_repr.as_ref()?,
-    };
-    let name = strip_null(operand).0;
-    Some(name.strip_suffix(" + eager").unwrap_or(name))
+    match instruction.arg_val.as_ref() {
+        Some(Value::String(value)) => Some(value),
+        _ => None,
+    }
 }
 
 fn dead_assignment(target: &str) -> Stmt {
@@ -626,13 +699,22 @@ fn preserve_else<'a>(
     callee: &str,
     is_310_or_311: bool,
     depth: usize,
-) {
+    budget: &mut AstBudget,
+) -> DecodeResult<()> {
     if depth >= MAX_DEPTH {
-        return;
+        return Ok(());
     }
     for stmt in statements {
         let mut visit = |body: &mut [Stmt]| {
-            preserve_else(body, names, constants, callee, is_310_or_311, depth + 1);
+            preserve_else(
+                body,
+                names,
+                constants,
+                callee,
+                is_310_or_311,
+                depth + 1,
+                budget,
+            )
         };
         match stmt {
             Stmt::TryStmt {
@@ -642,11 +724,11 @@ fn preserve_else<'a>(
                 finally_body,
             } => {
                 for handler in handlers.iter_mut() {
-                    visit(&mut handler.body);
+                    visit(&mut handler.body)?;
                 }
-                visit(else_body);
+                visit(else_body)?;
                 if let Some(finally_body) = finally_body {
-                    visit(finally_body);
+                    visit(finally_body)?;
                     let star = handlers.iter().any(|handler| handler.is_star);
                     if (star || is_310_or_311)
                         && else_body.is_empty()
@@ -662,14 +744,21 @@ fn preserve_else<'a>(
                         )
                     {
                         if star {
-                            else_body.extend(
-                                names
-                                    .iter()
-                                    .map(|value| expression_statement(name(value.as_str()))),
-                            );
+                            for value in names {
+                                budget.collection_items(
+                                    1,
+                                    size_of::<Stmt>() + size_of::<Expr>() + value.len(),
+                                )?;
+                                else_body.push(expression_statement(name(value.as_str())));
+                            }
                         }
                         if has_call_with_constant(finally_body, 0) {
                             if let Some(value) = constants.next() {
+                                budget.collection_items(
+                                    1,
+                                    size_of::<Stmt>() + 3 * size_of::<Expr>() + callee.len(),
+                                )?;
+                                budget.value(Some(value), 0)?;
                                 else_body.push(expression_statement(call(
                                     name(callee),
                                     vec![constant(Some(value.clone()))],
@@ -679,9 +768,17 @@ fn preserve_else<'a>(
                         }
                     }
                 }
-                preserve_else(body, names, constants, callee, is_310_or_311, depth + 1);
+                preserve_else(
+                    body,
+                    names,
+                    constants,
+                    callee,
+                    is_310_or_311,
+                    depth + 1,
+                    budget,
+                )?;
             }
-            Stmt::WithStmt { body, .. } => visit(body),
+            Stmt::WithStmt { body, .. } => visit(body)?,
             Stmt::ForStmt {
                 body, else_body, ..
             }
@@ -693,12 +790,13 @@ fn preserve_else<'a>(
                 else_body,
                 ..
             } => {
-                visit(body);
-                visit(else_body);
+                visit(body)?;
+                visit(else_body)?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn always_terminates(statements: &[Stmt], depth: usize) -> bool {
@@ -775,12 +873,16 @@ fn call_with_constant(expr: &Expr, depth: usize) -> bool {
             function,
             arguments,
             keyword_arguments,
-            ..
+            keyword_sequence,
         } => {
             arguments.iter().any(is_constant)
                 || keyword_arguments
                     .iter()
                     .any(|(_, value)| is_constant(value))
+                || keyword_sequence
+                    .iter()
+                    .flatten()
+                    .any(|(name, value)| name.is_some() && is_constant(value))
                 || nested(function)
                 || arguments.iter().any(nested)
         }
@@ -829,53 +931,6 @@ fn preservable(value: &Value) -> bool {
             | Value::Float(_)
             | Value::Complex { .. }
     )
-}
-
-fn valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    !name.starts_with(PLACEHOLDER)
-        && chars
-            .next()
-            .is_some_and(|first| first == '_' || first.is_alphabetic())
-        && chars.all(|character| character == '_' || character.is_alphanumeric())
-        && !matches!(
-            name,
-            "False"
-                | "None"
-                | "True"
-                | "and"
-                | "as"
-                | "assert"
-                | "async"
-                | "await"
-                | "break"
-                | "class"
-                | "continue"
-                | "def"
-                | "del"
-                | "elif"
-                | "else"
-                | "except"
-                | "finally"
-                | "for"
-                | "from"
-                | "global"
-                | "if"
-                | "import"
-                | "in"
-                | "is"
-                | "lambda"
-                | "nonlocal"
-                | "not"
-                | "or"
-                | "pass"
-                | "raise"
-                | "return"
-                | "try"
-                | "while"
-                | "with"
-                | "yield"
-        )
 }
 
 fn integer(value: &Value) -> Option<i128> {
@@ -985,7 +1040,11 @@ fn integer_difference(left: &Value, right: &Value) -> Option<Value> {
         std::mem::swap(&mut left, &mut right);
         left_negative ^= !add;
     }
-    let mut digits = Vec::with_capacity(left.len());
+    let capacity = left.len().checked_add(2)?;
+    AstBudget::new()
+        .collection_items(capacity, size_of::<u8>())
+        .ok()?;
+    let mut digits = Vec::with_capacity(capacity);
     let mut carry = 0;
     let mut right = right.bytes().rev();
     for digit in left.bytes().rev() {
@@ -993,24 +1052,22 @@ fn integer_difference(left: &Value, right: &Value) -> Option<Value> {
         let y = i32::from(right.next().map_or(0, |digit| digit - b'0'));
         let sum = x + if add { y } else { -y } + carry;
         carry = sum.div_euclid(10);
-        digits.push(char::from_digit(
-            u32::try_from(sum.rem_euclid(10)).ok()?,
-            10,
-        )?);
+        digits.push(b'0' + u8::try_from(sum.rem_euclid(10)).ok()?);
     }
     if carry == 1 {
-        digits.push('1');
+        digits.push(b'1');
     }
-    while digits.last() == Some(&'0') {
+    while digits.last() == Some(&b'0') {
         digits.pop();
     }
     if digits.is_empty() {
         return Some(Value::Long(0));
     }
     if left_negative {
-        digits.push('-');
+        digits.push(b'-');
     }
-    let decimal: String = digits.into_iter().rev().collect();
+    digits.reverse();
+    let decimal = String::from_utf8(digits).ok()?;
     Some(
         decimal
             .parse()

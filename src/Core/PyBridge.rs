@@ -29,6 +29,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 6 * MAX_INPUT_BYTES + 128;
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JSON_VALUES: usize = 2 * 1024 * 1024;
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_SCRIPT: &str = r#"
 import sys, marshal, dis, json, os, struct, types, importlib.util
@@ -161,6 +162,10 @@ def serialize_co(co, budget, depth=0):
             val = consts[ins.arg]
             if isinstance(ins.argval, types.CodeType):
                 argrepr = f'<code:{ins.argval.co_name}>'
+        elif ins.opname == 'FORMAT_VALUE':
+            # Older disassemblers return (conversion builtin, has_format_spec).
+            conversion, has_spec = val
+            val = serialize_const((conversion.__name__ if conversion is not None else None, has_spec), budget)
         elif ins.opname in ('LOAD_COMMON_CONSTANT', 'CONVERT_VALUE') and isinstance(val, (type, types.BuiltinFunctionType)):
             # 3.15 disassembly exposes the actual builtins for these operands.
             argrepr = val.__name__
@@ -827,7 +832,7 @@ impl PyBridge {
 
     fn local_name(value: Option<&PythonValue>) -> Option<&str> {
         match value {
-            Some(PythonValue::String(name)) if !name.is_empty() => Some(name),
+            Some(PythonValue::String(name)) => Some(name),
             _ => None,
         }
     }
@@ -1332,11 +1337,15 @@ fn json_string(text: &str) -> String {
 
 struct JsonParser<'a> {
     rest: &'a str,
+    remaining_values: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn parse(text: &'a str) -> Result<JsonValue, BridgeProcessException> {
-        let mut parser = Self { rest: text };
+        let mut parser = Self {
+            rest: text,
+            remaining_values: MAX_JSON_VALUES,
+        };
         let value = parser.value(0)?;
         parser.space();
         if !parser.rest.is_empty() {
@@ -1370,6 +1379,12 @@ impl<'a> JsonParser<'a> {
         if depth >= MAX_DEPTH * 4 {
             return Err(protocol_error("JSON nesting limit exceeded"));
         }
+        // Compact arrays and objects can occupy far more memory after decoding
+        // than their wire length. Charge each value before allocating it.
+        self.remaining_values = self
+            .remaining_values
+            .checked_sub(1)
+            .ok_or_else(json_value_limit)?;
         self.space();
         match self.rest.as_bytes().first() {
             Some(b'n') if self.take("null") => Ok(JsonValue::Null),
@@ -1409,6 +1424,9 @@ impl<'a> JsonParser<'a> {
         let mut object = BTreeMap::new();
         if !self.take("}") {
             loop {
+                if self.remaining_values == 0 {
+                    return Err(json_value_limit());
+                }
                 self.space();
                 let key = self.string()?;
                 self.space();
@@ -1522,6 +1540,10 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn json_value_limit() -> BridgeProcessException {
+    protocol_error("JSON value limit exceeded")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JsonParser, PyBridge};
@@ -1537,6 +1559,26 @@ mod tests {
         "instructions":[{"offset":0,"opcode":83,"opname":"RETURN_VALUE","arg":null,
         "argval":null,"argrepr":"","is_jump_target":false,"target":null,"starts_line":1}]
     }"#;
+
+    #[test]
+    fn rejects_arrays_and_objects_over_the_json_value_budget() {
+        for rest in ["[0,0,0]", "{\"a\":0,\"b\":0,\"c\":0}", "[[0,0]]"] {
+            let result = JsonParser {
+                rest,
+                remaining_values: 3,
+            }
+            .value(0);
+            assert!(result.is_err_and(|error| error.to_string().contains("JSON value limit")));
+        }
+        assert!(
+            JsonParser {
+                rest: "[0,0]",
+                remaining_values: 3
+            }
+            .value(0)
+            .is_ok()
+        );
+    }
 
     #[test]
     fn normalizes_jumps_and_fused_locals() {

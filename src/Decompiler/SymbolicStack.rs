@@ -6,11 +6,18 @@ use crate::ast::ast_budget::{AstBudget, MAX_AST_BYTES, size_error};
 use crate::ast::ast_nodes::ExprNode;
 use crate::model::fail_fast_exception::FailFastException;
 
+#[derive(Clone, Debug)]
+struct StackItem {
+    expr: Arc<ExprNode>,
+    bytes: usize,
+    load_index: Option<usize>,
+}
+
 /// The symbolic values associated with a bytecode evaluation stack.
 #[derive(Clone, Debug, Default)]
 pub struct SymbolicStack {
     // Branch snapshots share values until a branch consumes or edits one.
-    items: Vec<(Arc<ExprNode>, usize)>,
+    items: Vec<StackItem>,
     bytes: usize,
 }
 
@@ -29,14 +36,30 @@ impl SymbolicStack {
     /// Appends a value to the top of the stack.
     pub fn push(&mut self, expr: ExprNode) {
         let bytes = AstBudget::expression_size(&expr).unwrap_or(MAX_AST_BYTES + 1);
-        self.items.push((Arc::new(expr), bytes));
+        self.items.push(StackItem {
+            expr: Arc::new(expr),
+            bytes,
+            load_index: None,
+        });
         self.bytes += bytes;
     }
 
     pub(super) fn push_checked(&mut self, expr: ExprNode) -> Result<(), FailFastException> {
+        self.push_with_load_index(expr, None)
+    }
+
+    pub(super) fn push_with_load_index(
+        &mut self,
+        expr: ExprNode,
+        load_index: Option<usize>,
+    ) -> Result<(), FailFastException> {
         let bytes = AstBudget::expression_size(&expr)?;
         self.check_capacity(bytes)?;
-        self.items.push((Arc::new(expr), bytes));
+        self.items.push(StackItem {
+            expr: Arc::new(expr),
+            bytes,
+            load_index,
+        });
         self.bytes += bytes;
         Ok(())
     }
@@ -50,11 +73,17 @@ impl SymbolicStack {
 
     /// Removes and returns the topmost value.
     pub fn pop(&mut self) -> Result<ExprNode, FailFastException> {
+        self.pop_with_load_index().map(|(expr, _)| expr)
+    }
+
+    pub(super) fn pop_with_load_index(
+        &mut self,
+    ) -> Result<(ExprNode, Option<usize>), FailFastException> {
         self.items
             .pop()
-            .map(|(expr, bytes)| {
-                self.bytes -= bytes;
-                Arc::unwrap_or_clone(expr)
+            .map(|item| {
+                self.bytes -= item.bytes;
+                (Arc::unwrap_or_clone(item.expr), item.load_index)
             })
             .ok_or_else(|| FailFastException::new("Stack underflow", None))
     }
@@ -64,7 +93,7 @@ impl SymbolicStack {
         usize::try_from(depth)
             .ok()
             .and_then(|depth| self.items.iter().rev().nth(depth))
-            .map(|(item, _)| item.as_ref())
+            .map(|item| item.expr.as_ref())
             .ok_or_else(|| {
                 FailFastException::new(
                     format!("Stack depth out of range: {depth} >= {}", self.count()),
@@ -96,16 +125,15 @@ impl SymbolicStack {
             .ok()
             .and_then(|n| count.checked_sub(n))
             .and_then(|index| self.items.get(index));
-        let Some((item, bytes)) = item else {
+        let Some(item) = item else {
             return Err(FailFastException::new(
                 format!("Copy index out of range: {n} > {count}"),
                 None,
             ));
         };
-        let bytes = *bytes;
-        self.check_capacity(bytes)?;
-        self.items.push((Arc::clone(item), bytes));
-        self.bytes += bytes;
+        self.check_capacity(item.bytes)?;
+        self.bytes += item.bytes;
+        self.items.push(item.clone());
         Ok(())
     }
 
@@ -124,9 +152,9 @@ impl SymbolicStack {
         Ok(self
             .items
             .drain(start..)
-            .map(|(item, bytes)| {
-                self.bytes -= bytes;
-                Arc::unwrap_or_clone(item)
+            .map(|item| {
+                self.bytes -= item.bytes;
+                Arc::unwrap_or_clone(item.expr)
             })
             .collect())
     }
@@ -142,14 +170,14 @@ impl SymbolicStack {
         depth: usize,
         edit: impl FnOnce(&mut ExprNode),
     ) -> Result<(), FailFastException> {
-        let Some((item, bytes)) = self.items.iter_mut().rev().nth(depth) else {
+        let Some(item) = self.items.iter_mut().rev().nth(depth) else {
             return Ok(());
         };
-        edit(Arc::make_mut(item));
-        let measured = AstBudget::expression_size(item);
-        self.bytes -= *bytes;
-        *bytes = measured.as_ref().copied().unwrap_or(MAX_AST_BYTES + 1);
-        self.bytes += *bytes;
+        edit(Arc::make_mut(&mut item.expr));
+        let measured = AstBudget::expression_size(&item.expr);
+        self.bytes -= item.bytes;
+        item.bytes = measured.as_ref().copied().unwrap_or(MAX_AST_BYTES + 1);
+        self.bytes += item.bytes;
         measured?;
         self.check_capacity(0)
     }

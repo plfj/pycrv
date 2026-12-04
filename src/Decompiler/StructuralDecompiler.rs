@@ -9,7 +9,7 @@ use super::exception_regions::FinallyExits;
 use super::symbolic_stack::SymbolicStack;
 use crate::analysis::synthetic_cleanup_pass::SyntheticCleanupPass;
 use crate::ast::ast_budget::AstBudget;
-use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
+use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt, TypeParameter};
 use crate::model::fail_fast_exception::FailFastException;
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::{PythonCodeObject, PythonValue as Value};
@@ -45,7 +45,9 @@ pub struct StructuralDecompiler<'a> {
     pub(super) with_depth: usize,
     pub(super) cleared_fast_vars: BTreeSet<String>,
     pub(super) active_kw_names: Option<Vec<String>>,
-    pub(super) type_params: Vec<String>,
+    pub(super) private_scope: Option<&'a str>,
+    pub(super) type_params: Vec<TypeParameter>,
+    pub(super) type_param_budget: AstBudget,
     pub(super) deferred_annotations: BTreeMap<i32, Annotation>,
     pub(super) compiler_artifacts: CompilerArtifacts,
     dead_branches: BTreeMap<usize, Stmt>,
@@ -65,8 +67,7 @@ impl<'a> StructuralDecompiler<'a> {
                 first_jump_to.entry(target).or_insert(index);
             }
             if ins.op_code == Op::LOAD_FAST_AND_CLEAR {
-                let text = operand_text(ins);
-                let (name, _) = strip_null(&text);
+                let name = operand_name(ins);
                 if !name.is_empty() {
                     cleared_fast_vars.insert(name.to_owned());
                 }
@@ -77,6 +78,10 @@ impl<'a> StructuralDecompiler<'a> {
             version.next().and_then(|n| n.parse().ok()).unwrap_or(0),
             version.next().and_then(|n| n.parse().ok()).unwrap_or(0),
         );
+        // Classes use a non-function scope with a name supplied by the class
+        // definition. Their nested functions inherit that private-name scope.
+        let private_scope =
+            (code.flags & 0x02 == 0 && !code.name.starts_with('<')).then_some(code.name.as_str());
         Self {
             code,
             instrs,
@@ -90,9 +95,11 @@ impl<'a> StructuralDecompiler<'a> {
             with_depth: 0,
             cleared_fast_vars,
             active_kw_names: None,
+            private_scope,
             type_params: Vec::new(),
+            type_param_budget: AstBudget::new(),
             deferred_annotations: BTreeMap::new(),
-            compiler_artifacts: CompilerArtifacts::new(code, version),
+            compiler_artifacts: CompilerArtifacts::default(),
             dead_branches: BTreeMap::new(),
             version,
         }
@@ -102,6 +109,7 @@ impl<'a> StructuralDecompiler<'a> {
     pub fn decompile(&mut self) -> DecodeResult<Vec<Stmt>> {
         self.active_kw_names = None;
         self.type_params.clear();
+        self.type_param_budget = AstBudget::new();
         self.deferred_annotations.clear();
         self.decompile_body().map_err(|error| {
             FailFastException::new(
@@ -113,7 +121,8 @@ impl<'a> StructuralDecompiler<'a> {
 
     fn decompile_body(&mut self) -> DecodeResult<Vec<Stmt>> {
         self.code.validate_control_flow()?;
-        self.dead_branches = self.plan_dead_branches();
+        self.compiler_artifacts = CompilerArtifacts::build(self.code, self.version)?;
+        self.dead_branches = self.plan_dead_branches()?;
         let mut statements =
             self.decompile_range(0..self.instrs.len(), &mut SymbolicStack::default())?;
         let mut modified = BTreeSet::new();
@@ -151,11 +160,13 @@ impl<'a> StructuralDecompiler<'a> {
                 },
             );
         }
-        self.preserve_unreachable_else(&mut statements);
+        let mut budget = AstBudget::new();
+        budget.statements(&statements)?;
+        self.preserve_unreachable_else(&mut statements, &mut budget)?;
         if self.version >= (3, 12) {
             self.merge_trailing_conditional_return(&mut statements)?;
         }
-        self.append_unused_name_references(&mut statements);
+        self.append_unused_name_references(&mut statements, &mut budget)?;
         AstBudget::new().statements(&statements)?;
         SyntheticCleanupPass::clean_statements(statements)
     }
@@ -350,7 +361,7 @@ impl<'a> StructuralDecompiler<'a> {
                 self.instruction(target)?.offset
             )));
         }
-        if let Some((statement, next)) = self.try_import(index, end) {
+        if let Some((statement, next)) = self.try_import(index, end)? {
             statements.push(statement);
             return Ok(next);
         }
@@ -567,10 +578,27 @@ pub(super) const fn is_none(value: &Expr) -> bool {
 }
 
 pub(super) fn operand_text(ins: &Instruction) -> String {
-    ins.arg_repr
-        .clone()
-        .or_else(|| ins.arg_val.as_ref().map(ToString::to_string))
-        .unwrap_or_default()
+    operand_name(ins).to_owned()
+}
+
+pub(super) fn operand_name(ins: &Instruction) -> &str {
+    match &ins.arg_val {
+        Some(Value::String(name)) => name,
+        _ if matches!(
+            ins.op_name.as_str(),
+            "LOAD_COMMON_CONSTANT" | "LOAD_SPECIAL"
+        ) =>
+        {
+            ins.arg_repr.as_deref().unwrap_or_default()
+        }
+        _ => "",
+    }
+}
+
+pub(super) fn call_operand(ins: &Instruction) -> (&str, bool) {
+    let (display_name, marked) = strip_null(ins.arg_repr.as_deref().unwrap_or_default());
+    let name = operand_name(ins);
+    (name, marked && display_name == name)
 }
 
 pub(super) fn strip_null(value: &str) -> (&str, bool) {
@@ -640,9 +668,11 @@ mod tests {
     use super::{
         Expr, Instruction, MAX_DEPTH, Op, PythonCodeObject, Stmt, StructuralDecompiler, Value,
     };
+    use crate::ast::ast_budget::MAX_AST_BYTES;
     use crate::decompiler::python_emitter::PythonEmitter;
     use crate::decompiler::symbolic_stack::SymbolicStack;
     use crate::model::exception_table_entry::ExceptionTableEntry;
+    use crate::model::fail_fast_exception::FailFastException;
     use crate::model::frozen_set_value::FrozenSetValue;
 
     fn instruction(offset: i32, op_code: i32, target_offset: Option<i32>) -> Instruction {
@@ -805,7 +835,7 @@ mod tests {
 
     #[test]
     fn distinguishes_dotted_import_bindings() {
-        let instructions = named_instructions(&[
+        let mut instructions = named_instructions(&[
             (Op::LOAD_CONST, None, None),
             (Op::LOAD_CONST, None, None),
             (Op::IMPORT_NAME, Some("alpha.beta.gamma"), None),
@@ -821,12 +851,196 @@ mod tests {
             (Op::POP_TOP, None, None),
             (Op::RETURN_CONST, None, None),
         ]);
+        instructions[0].arg_val = Some(Value::Integer(0));
+        instructions[4].arg_val = Some(Value::Integer(0));
         let code = code(instructions);
         let statements = StructuralDecompiler::new(&code).decompile().unwrap();
         assert_eq!(
             PythonEmitter::emit(&statements).unwrap(),
             "import alpha.beta.gamma\nimport alpha.beta.gamma as alpha\n"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_import_levels_during_ast_construction() {
+        for level in [-1, 65, 2_147_483_647] {
+            let mut instructions = named_instructions(&[
+                (Op::LOAD_CONST, None, None),
+                (Op::LOAD_CONST, None, None),
+                (Op::IMPORT_NAME, Some("pkg"), None),
+                (Op::IMPORT_FROM, Some("item"), None),
+                (Op::STORE_NAME, Some("item"), None),
+                (Op::POP_TOP, None, None),
+            ]);
+            instructions[0].arg_val = Some(Value::Integer(level));
+            instructions[1].arg_val =
+                Some(Value::Tuple(vec![Some(Value::String("item".to_owned()))]));
+            let code = code(instructions);
+            let error: FailFastException =
+                StructuralDecompiler::new(&code).decompile().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid relative import level {level}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_module_and_wildcard_operands_during_ast_construction() {
+        let cases = [
+            ("pkg..sub", vec!["*"], "invalid Python module name"),
+            ("pkg", vec!["*", "name"], "invalid wildcard import"),
+        ];
+        for (module, from_list, diagnostic) in cases {
+            let mut instructions = named_instructions(&[
+                (Op::LOAD_CONST, None, None),
+                (Op::LOAD_CONST, None, None),
+                (Op::IMPORT_NAME, Some(module), None),
+                (Op::IMPORT_STAR, None, None),
+            ]);
+            instructions[0].arg_val = Some(Value::Integer(0));
+            instructions[1].arg_val = Some(Value::Tuple(
+                from_list
+                    .into_iter()
+                    .map(|item| Some(Value::String(item.to_owned())))
+                    .collect(),
+            ));
+            let code = code(instructions);
+            let error: FailFastException =
+                StructuralDecompiler::new(&code).decompile().unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
+    }
+
+    #[test]
+    fn validates_decoded_attribute_and_empty_load_names() {
+        for (opcode, operand, repr) in [
+            (Op::LOAD_ATTR, Some("name + NULL|self"), "name + NULL|self"),
+            (Op::LOAD_ATTR, Some("name;label"), "name"),
+            (Op::LOAD_NAME, Some(""), "name"),
+            (Op::LOAD_NAME, None, "name"),
+        ] {
+            let mut instructions = named_instructions(&[
+                (Op::LOAD_NAME, Some("receiver"), None),
+                (opcode, operand, None),
+                (Op::POP_TOP, None, None),
+                (Op::RETURN_CONST, None, None),
+            ]);
+            instructions[1].arg_repr = Some(repr.to_owned());
+            let code = code(instructions);
+            let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+            let error: FailFastException = PythonEmitter::emit(&statements).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid Python identifier"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_literal_keys_and_unpacking_order_in_calls() {
+        let mut instructions = named_instructions(&[
+            (Op::LOAD_NAME, Some("invoke"), None),
+            (Op::BUILD_TUPLE, None, None),
+            (Op::BUILD_MAP, None, None),
+            (Op::LOAD_NAME, Some("first"), None),
+            (Op::DICT_MERGE, None, None),
+            (Op::LOAD_CONST, Some("class;label\n"), None),
+            (Op::LOAD_NAME, Some("value"), None),
+            (Op::BUILD_MAP, None, None),
+            (Op::DICT_MERGE, None, None),
+            (Op::CALL_FUNCTION_EX, None, None),
+            (Op::POP_TOP, None, None),
+        ]);
+        instructions[7].op_arg = Some(1);
+        let code = code(instructions);
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        assert_eq!(
+            PythonEmitter::emit(&statements).unwrap(),
+            "invoke(**first, **{\"class;label\\n\": value})\n"
+        );
+    }
+
+    #[test]
+    fn distinguishes_empty_positional_splats_from_implicit_empty_tuples() {
+        let mut code = code(named_instructions(&[
+            (Op::LOAD_NAME, Some("invoke"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::LOAD_CONST, Some("named"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::BUILD_MAP, None, None),
+            (Op::LOAD_NAME, Some("extra"), None),
+            (Op::DICT_MERGE, None, None),
+            (Op::CALL_FUNCTION_EX, None, None),
+            (Op::POP_TOP, None, None),
+            (Op::LOAD_NAME, Some("invoke"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::LOAD_CONST, Some("explicit"), None),
+            (Op::LOAD_CONST, None, None),
+            (Op::BUILD_MAP, None, None),
+            (Op::CALL_FUNCTION_EX, None, None),
+            (Op::POP_TOP, None, None),
+        ]));
+        code.python_version = "3.10.0".to_owned();
+        code.constants = vec![
+            Some(Value::String("named".to_owned())),
+            Some(Value::Integer(1)),
+            Some(Value::Tuple(vec![])),
+            Some(Value::String("explicit".to_owned())),
+            Some(Value::Integer(2)),
+        ];
+        for (position, slot) in [(1, 2), (2, 0), (3, 1), (10, 2), (11, 3), (12, 4)] {
+            code.instructions[position].op_arg = Some(i32::try_from(slot).unwrap());
+            code.instructions[position].arg_val = code.constants[slot].clone();
+        }
+        for position in [4, 6, 7, 13, 14] {
+            code.instructions[position].op_arg = Some(1);
+        }
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        assert_eq!(
+            PythonEmitter::emit(&statements).unwrap(),
+            "invoke(named=1, **extra)\ninvoke(*(), explicit=2)\n"
+        );
+    }
+
+    #[test]
+    fn validates_unused_parameter_names_from_the_local_name_table() {
+        let mut child = code(vec![instruction(0, Op::RETURN_CONST, None)]);
+        child.name = "function".to_owned();
+        child.qual_name = child.name.clone();
+        child.arg_count = 1;
+        child.var_names.push("arg, label".to_owned());
+        let mut instructions = named_instructions(&[
+            (Op::LOAD_CONST, None, None),
+            (Op::MAKE_FUNCTION, None, None),
+            (Op::STORE_NAME, Some("function"), None),
+            (Op::RETURN_CONST, None, None),
+        ]);
+        instructions[0].arg_val = Some(Value::Code(Arc::new(child)));
+        let code = code(instructions);
+        let statements = StructuralDecompiler::new(&code).decompile().unwrap();
+        let error: FailFastException = PythonEmitter::emit(&statements).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid Python identifier"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_byte_literal_expansion_over_the_ast_budget() {
+        let mut instructions = named_instructions(&[
+            (Op::BUILD_LIST, None, None),
+            (Op::LOAD_CONST, None, None),
+            (Op::LIST_EXTEND, None, None),
+            (Op::STORE_NAME, Some("items"), None),
+        ]);
+        let count = MAX_AST_BYTES / (size_of::<Expr>() + size_of::<Option<Value>>()) + 1;
+        instructions[1].arg_val = Some(Value::Bytes(vec![0; count]));
+        let code = code(instructions);
+        let error: FailFastException = StructuralDecompiler::new(&code).decompile().unwrap_err();
+        assert!(error.to_string().contains("construction budget"), "{error}");
     }
 
     #[test]
@@ -1160,14 +1374,16 @@ mod tests {
             (Op::POP_JUMP_IF_FALSE, None, Some(14)),
             (Op::NOT_TAKEN, None, None),
             (Op::LOAD_FAST, Some("text"), None),
-            (Op::LOAD_ATTR, Some("strip + NULL|self"), None),
+            (Op::LOAD_ATTR, Some("strip"), None),
             (Op::CALL, None, None),
             (Op::RETURN_VALUE, None, None),
             (Op::LOAD_FAST, Some("text"), None),
-            (Op::LOAD_ATTR, Some("title + NULL|self"), None),
+            (Op::LOAD_ATTR, Some("title"), None),
             (Op::CALL, None, None),
             (Op::RETURN_VALUE, None, None),
         ]));
+        code.instructions[4].arg_repr = Some("strip + NULL|self".to_owned());
+        code.instructions[8].arg_repr = Some("title + NULL|self".to_owned());
         code.name = String::from("<lambda>");
         let statements = StructuralDecompiler::new(&code)
             .decompile()

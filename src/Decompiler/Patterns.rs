@@ -4,19 +4,22 @@ use std::collections::BTreeSet;
 
 use super::instruction_execution::compare_operator;
 use super::structural_decompiler::{
-    MAX_DEPTH, Recognition, StructuralDecompiler, constant, is_store, name, operand_text,
+    MAX_DEPTH, Recognition, StructuralDecompiler, constant, is_store, name, operand_name,
 };
 use super::symbolic_stack::SymbolicStack;
+use crate::ast::ast_budget::AstBudget;
 use crate::ast::ast_nodes::{ExprNode as Expr, MatchCase, PatternNode as Node, StmtNode as Stmt};
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::PythonValue as Value;
 
+pub(super) const MAX_PATTERN_ITEMS: usize = 65_536;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SlotId(usize);
 
-#[derive(Default, Clone)]
-struct Slot {
-    name: Option<String>,
+#[derive(Default, Clone, Copy)]
+struct Slot<'code> {
+    name: Option<&'code str>,
     capture: bool,
 }
 
@@ -52,7 +55,8 @@ struct PatternState {
 struct PatternReader<'a, 'code> {
     decoder: &'a StructuralDecompiler<'code>,
     end: usize,
-    slots: Vec<Slot>,
+    slots: Vec<Slot<'code>>,
+    budget: AstBudget,
 }
 
 impl StructuralDecompiler<'_> {
@@ -68,16 +72,19 @@ impl StructuralDecompiler<'_> {
         let mut subject_stack = stack.clone();
         let subject = Box::new(subject_stack.pop()?);
         let mut cases = Vec::new();
+        let mut budget = AstBudget::new();
         let mut cursor = index;
         let mut exit = end;
         let mut can_capture = false;
         while cursor < exit && cases.len() < 256 {
             if self.op(cursor) == Some(Op::NOP) && !cases.is_empty() {
-                cases.push(MatchCase {
+                let case = MatchCase {
                     pattern: Node::MatchWildcardPattern,
                     guard: None,
                     body: self.decompile_range(cursor + 1..exit, &mut subject_stack.clone())?,
-                });
+                };
+                budget.match_case(&case, 0)?;
+                cases.push(case);
                 cursor = exit;
                 break;
             }
@@ -119,12 +126,14 @@ impl StructuralDecompiler<'_> {
                 }
             }
             let body = self.decompile_range(start..body_end, &mut subject_stack.clone())?;
-            cases.push(MatchCase {
+            can_capture = case.copies_subject;
+            let case = MatchCase {
                 pattern: case.pattern,
                 guard,
                 body,
-            });
-            can_capture = case.copies_subject;
+            };
+            budget.match_case(&case, 0)?;
+            cases.push(case);
             cursor = next.min(exit);
         }
         if cases.is_empty() {
@@ -167,6 +176,7 @@ impl StructuralDecompiler<'_> {
             }
         }
         reader.slots.clear();
+        reader.budget = AstBudget::new();
         reader.read_case(start, false)
     }
 }
@@ -177,6 +187,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
             decoder,
             end,
             slots: Vec::new(),
+            budget: AstBudget::new(),
         }
     }
 
@@ -435,6 +446,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
                 self.advance(state);
                 state.stack.pop()?;
                 let (size, star) = shape.unwrap_or((1, true));
+                self.charge_patterns(size)?;
                 let mut items = (0..size).map(|_| Pattern::Wildcard).collect::<Vec<_>>();
                 if star {
                     *items.last_mut()? = Pattern::Star(self.slot());
@@ -484,6 +496,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         star: bool,
         depth: usize,
     ) -> Option<Vec<Pattern>> {
+        self.charge_patterns(size)?;
         let mut items = (0..size).map(|_| None).collect::<Vec<_>>();
         while self.is_copy(state.index) {
             let mut next = self.next(state.index + 1);
@@ -599,12 +612,16 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         ))
     }
 
-    fn mapping_keys(&self, state: &mut PatternState) -> Option<Vec<Expr>> {
+    fn mapping_keys(&mut self, state: &mut PatternState) -> Option<Vec<Expr>> {
         if self.decoder.op(state.index) == Some(Op::LOAD_CONST) {
             let Value::Tuple(items) = self.decoder.instrs.get(state.index)?.arg_val.as_ref()?
             else {
                 return None;
             };
+            if items.len() > MAX_PATTERN_ITEMS {
+                return None;
+            }
+            self.budget.constant_elements(items).ok()?;
             self.advance(state);
             return Some(items.iter().cloned().map(constant).collect());
         }
@@ -620,6 +637,9 @@ impl<'a, 'code> PatternReader<'a, 'code> {
                     | Op::LEGACY_LOAD_CLASSDEREF
             )
         ) {
+            if keys.len() == MAX_PATTERN_ITEMS {
+                return None;
+            }
             keys.push(self.read_value(state)?);
         }
         if self.decoder.op(state.index) != Some(Op::BUILD_TUPLE)
@@ -639,6 +659,10 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         self.expect(state, Op::DICT_UPDATE)?;
         state.stack.pop()?;
         let count = self.count(state.index)?;
+        if count > self.end.saturating_sub(state.index) {
+            return None;
+        }
+        self.charge_patterns(count)?;
         self.expect(state, Op::UNPACK_SEQUENCE)?;
         state.stack.pop()?;
         for _ in 0..count {
@@ -698,19 +722,26 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         let Value::Tuple(attrs) = self.decoder.instrs.get(state.index)?.arg_val.as_ref()? else {
             return None;
         };
-        let attrs = attrs
-            .iter()
-            .map(|attr| match attr.as_ref()? {
-                Value::String(attr) => Some(attr.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
+        if attrs.len() > MAX_PATTERN_ITEMS {
+            return None;
+        }
+        self.budget
+            .collection_items(attrs.len(), size_of::<String>())
+            .ok()?;
+        let mut names = Vec::new();
+        for attr in attrs {
+            let Some(Value::String(attr)) = attr else {
+                return None;
+            };
+            self.budget.collection_items(1, attr.len()).ok()?;
+            names.push(attr.clone());
+        }
         state.stack.pop()?;
         state.stack.push(self.slot());
         self.advance(state);
         let positional = self.count(state.index)?;
         self.match_result(state, Op::MATCH_CLASS)?;
-        let total = positional + attrs.len();
+        let total = positional.checked_add(names.len())?;
         let patterns = if self.decoder.op(state.index) == Some(Op::UNPACK_SEQUENCE) {
             self.unpack_patterns(state, total, None, depth)?
         } else if total == 0 {
@@ -720,7 +751,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         } else {
             return None;
         };
-        let mut attrs = attrs.into_iter();
+        let mut attrs = names.into_iter();
         let patterns = patterns
             .into_iter()
             .enumerate()
@@ -756,6 +787,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         {
             return None;
         }
+        self.charge_patterns(count)?;
         self.advance(state);
         state.stack.pop()?;
         let elements = (0..count).map(|_| self.slot()).collect::<Vec<_>>();
@@ -772,22 +804,41 @@ impl<'a, 'code> PatternReader<'a, 'code> {
         Some(patterns)
     }
 
-    fn read_value(&self, state: &mut PatternState) -> Option<Expr> {
+    fn charge_patterns(&mut self, count: usize) -> Option<()> {
+        if count > MAX_PATTERN_ITEMS {
+            return None;
+        }
+        self.budget
+            .collection_items(count, size_of::<Pattern>() + size_of::<Node>())
+            .ok()
+    }
+
+    fn read_value(&mut self, state: &mut PatternState) -> Option<Expr> {
         let ins = self.decoder.instrs.get(state.index)?;
         self.advance(state);
         if ins.op_code == Op::LOAD_CONST {
+            self.budget
+                .constant_elements(std::slice::from_ref(&ins.arg_val))
+                .ok()?;
             return Some(constant(ins.arg_val.clone()));
         }
-        let mut value = name(operand_text(ins));
+        let identifier = operand_name(ins);
+        self.budget
+            .collection_items(1, size_of::<Expr>() + identifier.len())
+            .ok()?;
+        let mut value = name(identifier);
         let mut depth = 0;
         while self.decoder.op(state.index) == Some(Op::LOAD_ATTR) && state.index < self.end {
             if depth == MAX_DEPTH {
                 return None;
             }
-            let attr = self.decoder.instrs.get(state.index)?;
+            let attribute = operand_name(self.decoder.instrs.get(state.index)?);
+            self.budget
+                .collection_items(1, size_of::<Expr>() + attribute.len())
+                .ok()?;
             value = Expr::AttributeExpr {
                 target: Box::new(value),
-                attribute: operand_text(attr),
+                attribute: attribute.to_owned(),
             };
             self.advance(state);
             depth += 1;
@@ -838,7 +889,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
             Pattern::Value(value) => Node::MatchValuePattern { value },
             Pattern::Wildcard => Node::MatchWildcardPattern,
             Pattern::Capture(slot, pattern) => {
-                let name = self.slots.get(slot.0)?.name.clone()?;
+                let name = self.capture_name(slot, None)?;
                 let pattern = match pattern {
                     Some(pattern) => Some(Box::new(self.resolve(*pattern, next)?)),
                     None => None,
@@ -846,12 +897,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
                 Node::MatchAsPattern { pattern, name }
             }
             Pattern::Star(slot) => Node::MatchStarPattern {
-                name: self
-                    .slots
-                    .get(slot.0)?
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "_".to_owned()),
+                name: self.capture_name(slot, Some("_"))?,
             },
             Pattern::Sequence(patterns) => Node::MatchSequencePattern {
                 patterns: self.resolve_items(patterns, next)?,
@@ -879,12 +925,12 @@ impl<'a, 'code> PatternReader<'a, 'code> {
                 let captures = &alternatives.first()?.1;
                 let names = captures
                     .iter()
-                    .map(|slot| self.slots.get(slot.0).map(|slot| slot.name.clone()))
+                    .map(|slot| self.slots.get(slot.0).map(|slot| slot.name))
                     .collect::<Option<Vec<_>>>()?;
                 let mut patterns = Vec::with_capacity(alternatives.len());
                 for (pattern, slots) in alternatives {
-                    for (slot, name) in slots.into_iter().zip(&names) {
-                        self.slots.get_mut(slot.0)?.name.clone_from(name);
+                    for (slot, &name) in slots.into_iter().zip(&names) {
+                        self.slots.get_mut(slot.0)?.name = name;
                     }
                     patterns.push(self.resolve(pattern, next)?);
                 }
@@ -906,12 +952,18 @@ impl<'a, 'code> PatternReader<'a, 'code> {
     }
 
     fn bind(&mut self, slot: SlotId, index: usize) -> Option<()> {
-        let name = operand_text(self.decoder.instrs.get(index)?);
+        let name = operand_name(self.decoder.instrs.get(index)?);
         if name.is_empty() {
             return None;
         }
         self.slots.get_mut(slot.0)?.name = Some(name);
         Some(())
+    }
+
+    fn capture_name(&mut self, slot: SlotId, default: Option<&str>) -> Option<String> {
+        let name = self.slots.get(slot.0)?.name.or(default)?;
+        self.budget.collection_items(1, name.len()).ok()?;
+        Some(name.to_owned())
     }
 
     fn slot(&mut self) -> SlotId {
@@ -923,7 +975,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
     fn copy(&mut self, state: &mut PatternState, depth: usize) -> Option<SlotId> {
         let old = state.stack.get(state.stack.len().checked_sub(depth)?)?;
         let new = SlotId(self.slots.len());
-        self.slots.push(self.slots.get(old.0)?.clone());
+        self.slots.push(*self.slots.get(old.0)?);
         state.stack.push(new);
         Some(new)
     }
@@ -986,7 +1038,7 @@ impl<'a, 'code> PatternReader<'a, 'code> {
     fn count(&self, index: usize) -> Option<usize> {
         usize::try_from(self.decoder.arg(index)?)
             .ok()
-            .filter(|&count| count <= 65_536)
+            .filter(|&count| count <= MAX_PATTERN_ITEMS)
     }
 
     fn small_constant(&self, index: usize) -> Option<usize> {
@@ -996,7 +1048,9 @@ impl<'a, 'code> PatternReader<'a, 'code> {
             (Op::LOAD_CONST, Some(Value::Long(value))) => *value,
             _ => return None,
         };
-        usize::try_from(value).ok().filter(|&value| value <= 65_536)
+        usize::try_from(value)
+            .ok()
+            .filter(|&value| value <= MAX_PATTERN_ITEMS)
     }
 
     fn is_subscript(&self, index: usize) -> bool {

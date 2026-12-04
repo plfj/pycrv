@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use super::compiler_artifacts::CompilerArtifacts;
 use super::control_structures::{branch_test, combine_bool};
 use super::instruction_execution::call;
 use super::structural_decompiler::{
@@ -42,6 +43,7 @@ impl StructuralDecompiler<'_> {
 
     fn legacy_comprehension_parts(&mut self, outer_iter: Expr) -> DecodeResult<ComprehensionParts> {
         self.code.validate_control_flow()?;
+        self.compiler_artifacts = CompilerArtifacts::build(self.code, self.version)?;
         let header = self
             .instrs
             .iter()

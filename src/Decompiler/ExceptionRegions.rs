@@ -855,7 +855,7 @@ impl StructuralDecompiler<'_> {
         }
         let (mut else_body, trailing) = completion?;
         if else_body.is_empty() {
-            else_body = self.synthesize_dead_else(&body, &handlers.clauses);
+            else_body = self.synthesize_dead_else(&body, &handlers.clauses)?;
         }
         let finally_body = if let Some(finally) = finally_region {
             let (handler_end, finally_body) = self.read_finally_body(finally, stack)?;

@@ -2,7 +2,22 @@
 
 use std::fmt;
 
+use crate::model::fail_fast_exception::FailFastException;
 use crate::model::python_code_object::PythonValue;
+
+const MAX_IMPORT_LEVEL: i32 = 64;
+
+pub(crate) fn import_level(level: i64) -> Result<i32, FailFastException> {
+    i32::try_from(level)
+        .ok()
+        .filter(|level| (0..=MAX_IMPORT_LEVEL).contains(level))
+        .ok_or_else(|| {
+            FailFastException::new(
+                format!("invalid relative import level {level}; expected 0..={MAX_IMPORT_LEVEL}"),
+                None,
+            )
+        })
+}
 
 /// The Python ellipsis singleton.
 #[derive(Clone, Copy, Debug)]
@@ -32,9 +47,53 @@ pub enum AstNode {
     PatternNode(PatternNode),
 }
 
+/// The stars preceding a named value or type parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterStars {
+    /// No stars.
+    None,
+    /// A variadic positional parameter or type variable tuple.
+    One,
+    /// A variadic keyword parameter or parameter specification.
+    Two,
+}
+
+/// A function or lambda parameter declaration.
+#[derive(Clone, Debug)]
+pub enum Parameter {
+    /// A parameter with a name, and optional annotation and default.
+    Named {
+        /// Parameter identifier.
+        name: String,
+        /// Variadic parameter prefix.
+        stars: ParameterStars,
+        /// Annotation expression, if present.
+        annotation: Option<Box<ExprNode>>,
+        /// Default expression, if present.
+        default: Option<Box<ExprNode>>,
+    },
+    /// The `/` separating positional-only parameters.
+    PositionalOnlySeparator,
+    /// The bare `*` before keyword-only parameters.
+    KeywordOnlySeparator,
+}
+
+/// A generic type parameter declaration.
+#[derive(Clone, Debug)]
+pub struct TypeParameter {
+    /// Type parameter identifier.
+    pub name: String,
+    /// Variadic type parameter prefix.
+    pub stars: ParameterStars,
+    /// A bound or tuple of constraints, if present.
+    pub bound: Option<Box<ExprNode>>,
+}
+
 /// A Python expression.
 #[derive(Clone, Debug)]
 pub enum ExprNode {
+    /// Interpreter call-stack marker with no Python source representation.
+    NullMarkerExpr,
     /// Literal value.
     ConstantExpr {
         /// Decoded constant, with `None` representing `None` in Python.
@@ -140,6 +199,11 @@ pub enum ExprNode {
         /// Key and value expressions; absent keys denote unpacking.
         entries: Vec<(Option<Self>, Self)>,
     },
+    /// Intermediate keyword mapping assembled for an unpacked call.
+    KeywordMappingExpr {
+        /// Initial named arguments followed by distinct mapping unpackings.
+        entries: Vec<(Option<Self>, Self)>,
+    },
     /// List comprehension.
     ListCompExpr {
         /// Element yielded by the comprehension.
@@ -179,8 +243,8 @@ pub enum ExprNode {
     },
     /// Anonymous function expression.
     LambdaExpr {
-        /// Rendered parameter declarations.
-        parameters: Vec<String>,
+        /// Parameter declarations.
+        parameters: Vec<Parameter>,
         /// Returned expression.
         body: Box<Self>,
     },
@@ -227,18 +291,18 @@ pub enum ExprNode {
     FunctionExpr {
         /// Function name.
         name: String,
-        /// Rendered parameter declarations.
-        parameters: Vec<String>,
+        /// Parameter declarations.
+        parameters: Vec<Parameter>,
         /// Function body.
         body: Vec<StmtNode>,
         /// Decorator expressions, if present.
         decorators: Option<Vec<Self>>,
         /// Type parameter declarations, if present.
-        type_params: Option<Vec<String>>,
+        type_params: Option<Vec<TypeParameter>>,
         /// Whether the function is asynchronous.
         is_async: bool,
         /// Return annotation, if present.
-        return_type: Option<String>,
+        return_type: Option<Box<Self>>,
     },
     /// Class object awaiting assignment or decoration.
     ClassExpr {
@@ -253,21 +317,21 @@ pub enum ExprNode {
         /// Decorator expressions, if present.
         decorators: Option<Vec<Self>>,
         /// Type parameter declarations, if present.
-        type_params: Option<Vec<String>>,
+        type_params: Option<Vec<TypeParameter>>,
     },
     /// Type alias awaiting assignment.
     TypeAliasExpr {
         /// Alias name.
         name: String,
         /// Type parameter declarations.
-        type_params: Vec<String>,
+        type_params: Vec<TypeParameter>,
         /// Aliased expression.
         value: Box<Self>,
     },
     /// Base expression carrying generic type parameters.
     GenericBaseExpr {
         /// Type parameter declarations.
-        type_params: Vec<String>,
+        type_params: Vec<TypeParameter>,
     },
 }
 
@@ -407,8 +471,8 @@ pub enum StmtNode {
     FunctionDefStmt {
         /// Function name.
         name: String,
-        /// Rendered parameter declarations.
-        parameters: Vec<String>,
+        /// Parameter declarations.
+        parameters: Vec<Parameter>,
         /// Function body.
         body: Vec<Self>,
         /// Decorator expressions, if present.
@@ -416,9 +480,9 @@ pub enum StmtNode {
         /// Whether the function is asynchronous.
         is_async: bool,
         /// Type parameter declarations, if present.
-        type_params: Option<Vec<String>>,
+        type_params: Option<Vec<TypeParameter>>,
         /// Return annotation, if present.
-        return_type: Option<String>,
+        return_type: Option<Box<ExprNode>>,
     },
     /// Class definition.
     ClassDefStmt {
@@ -433,14 +497,14 @@ pub enum StmtNode {
         /// Decorator expressions, if present.
         decorators: Option<Vec<ExprNode>>,
         /// Type parameter declarations, if present.
-        type_params: Option<Vec<String>>,
+        type_params: Option<Vec<TypeParameter>>,
     },
     /// Type alias declaration.
     TypeAliasStmt {
         /// Alias name.
         name: String,
         /// Type parameter declarations.
-        type_params: Vec<String>,
+        type_params: Vec<TypeParameter>,
         /// Aliased expression.
         value: Box<ExprNode>,
     },
@@ -451,11 +515,11 @@ pub enum StmtNode {
     },
     /// Import from an absolute or relative module.
     ImportFromStmt {
-        /// Module name, if supplied.
+        /// Dotted module name, or `None` for a relative import with no module name.
         module: Option<String>,
         /// Imported names and their bindings.
         names: Vec<ImportAlias>,
-        /// Relative import level.
+        /// Relative import level, from zero (absolute) to 64.
         level: i32,
     },
     /// Context manager statement.

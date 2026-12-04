@@ -5,8 +5,8 @@ use std::ops::{Range, RangeInclusive};
 
 use super::instruction_execution::{compare, compare_operator, unary};
 use super::structural_decompiler::{
-    DecodeResult, LoopRegion, MAX_DEPTH, Recognition, StructuralDecompiler, constant, fail,
-    is_jump, is_store, operand_text, strip_null,
+    DecodeResult, LoopRegion, MAX_DEPTH, Recognition, StructuralDecompiler, call_operand, constant,
+    fail, is_jump, is_store,
 };
 use super::symbolic_stack::SymbolicStack;
 use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
@@ -1917,7 +1917,7 @@ fn ternary(condition: Expr, if_true: Expr, if_false: Expr) -> Expr {
 fn is_assertion_load(ins: &Instruction) -> bool {
     ins.op_code == Op::LOAD_ASSERTION_ERROR
         || (matches!(ins.op_code, Op::LOAD_NAME | Op::LOAD_GLOBAL)
-            && strip_null(&operand_text(ins)).0 == "AssertionError")
+            && call_operand(ins).0 == "AssertionError")
 }
 
 fn transparent(op: i32) -> bool {

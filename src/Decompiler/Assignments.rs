@@ -1,12 +1,14 @@
 //! Assignment targets and import instruction sequences.
 
 use super::instruction_execution::slice_expr;
+use super::python_emitter::PythonEmitter;
 use super::structural_decompiler::{
-    MAX_DEPTH, Recognition, StructuralDecompiler, assignment, fail, is_store, name, operand_text,
-    starred, subscript,
+    MAX_DEPTH, Recognition, StructuralDecompiler, assignment, fail, is_store, name, operand_name,
+    operand_text, starred, subscript,
 };
 use super::symbolic_stack::SymbolicStack;
-use crate::ast::ast_nodes::{ExprNode as Expr, ImportAlias, StmtNode as Stmt};
+use crate::ast::ast_budget::AstBudget;
+use crate::ast::ast_nodes::{ExprNode as Expr, ImportAlias, StmtNode as Stmt, import_level};
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::PythonValue as Value;
 
@@ -101,7 +103,9 @@ impl StructuralDecompiler<'_> {
     }
 
     fn parse_unpack_group(&mut self, start: usize, end: usize, depth: usize) -> Recognition<Expr> {
-        let arg = self.arg(start).unwrap_or_default();
+        let raw = self.arg(start).unwrap_or_default();
+        let invalid_operand = || fail(format!("invalid unpack operand {raw}"));
+        let arg = usize::try_from(raw).map_err(|_| invalid_operand())?;
         let (count, star) = if self.op(start) == Some(Op::UNPACK_EX) {
             let before = arg & 0xff;
             (before + (arg >> 8) + 1, Some(before))
@@ -109,11 +113,10 @@ impl StructuralDecompiler<'_> {
             (arg, None)
         };
         let mut position = start + 1;
-        if arg < 0
-            || usize::try_from(count).map_or(true, |count| count > end.saturating_sub(position))
-        {
-            return Err(fail(format!("invalid unpack operand {arg}")));
+        if count > end.saturating_sub(position) {
+            return Err(invalid_operand());
         }
+        AstBudget::new().collection_items(count, size_of::<Expr>())?;
         let mut elements = Vec::new();
         for i in 0..count {
             let Some((target, next)) = self.parse_target(position, end, depth)? else {
@@ -145,29 +148,36 @@ impl StructuralDecompiler<'_> {
             }
         }
         if stack.count() >= 2 && self.op(index).is_some_and(is_store) {
-            let stores: Vec<_> = self
+            let stores = self
                 .instrs
                 .iter()
-                .enumerate()
                 .take(end)
                 .skip(index)
-                .take_while(|(_, ins)| is_store(ins.op_code))
-                .collect();
-            if stores.len() >= 2 && stores.len() <= stack.count() {
-                let elements = stores
-                    .iter()
-                    .rev()
-                    .map(|(_, ins)| name(operand_text(ins)))
-                    .collect();
-                let count = i32::try_from(stores.len())
-                    .map_err(|_| fail("assignment operand count overflow"))?;
+                .take_while(|ins| is_store(ins.op_code))
+                .take(stack.count() + 1)
+                .count();
+            if (2..=stack.count()).contains(&stores) {
+                let next = index + stores;
+                let mut budget = AstBudget::new();
+                let mut elements = Vec::new();
+                let targets = self
+                    .instrs
+                    .get(index..next)
+                    .ok_or_else(|| fail("assignment targets out of bounds"))?;
+                for ins in targets.iter().rev() {
+                    let target = operand_name(ins);
+                    budget.collection_items(1, size_of::<Expr>() + target.len())?;
+                    elements.push(name(target));
+                }
+                let count =
+                    i32::try_from(stores).map_err(|_| fail("assignment operand count overflow"))?;
                 let values = stack.pop_count(count)?;
                 return Ok(Some((
                     assignment(
                         vec![Expr::TupleExpr { elements }],
                         Expr::TupleExpr { elements: values },
                     ),
-                    index + stores.len(),
+                    next,
                 )));
             }
         }
@@ -269,8 +279,7 @@ impl StructuralDecompiler<'_> {
         {
             return Ok(None);
         }
-        let text = operand_text(self.instruction(index + 1)?);
-        let variable = text.strip_prefix("NULL + ").unwrap_or(&text);
+        let variable = operand_text(self.instruction(index + 1)?);
         if variable == "__classcell__" {
             return Ok(None);
         }
@@ -283,10 +292,10 @@ impl StructuralDecompiler<'_> {
         )))
     }
 
-    pub(super) fn try_import(&self, index: usize, end: usize) -> Option<(Stmt, usize)> {
+    pub(super) fn try_import(&self, index: usize, end: usize) -> Recognition<Stmt> {
         let level = self.skip_ops(index, end, &[Op::EXTENDED_ARG]);
         if self.op(level) != Some(Op::LOAD_CONST) || level >= end {
-            return None;
+            return Ok(None);
         }
         let from = self.skip_ops(level + 1, end, &[Op::EXTENDED_ARG]);
         let import = self.skip_ops(from + 1, end, &[Op::EXTENDED_ARG]);
@@ -294,30 +303,51 @@ impl StructuralDecompiler<'_> {
             || self.op(from) != Some(Op::LOAD_CONST)
             || self.op(import) != Some(Op::IMPORT_NAME)
         {
-            return None;
+            return Ok(None);
         }
-        let level = match self.instrs.get(level)?.arg_val.as_ref() {
-            Some(Value::Integer(value)) => *value,
-            Some(Value::Long(value)) => i32::try_from(*value).ok()?,
-            _ => 0,
+        let level = import_level(match self.instruction(level)?.arg_val.as_ref() {
+            Some(Value::Integer(value)) => i64::from(*value),
+            Some(Value::Long(value)) => *value,
+            _ => return Err(fail("invalid relative import level; expected an integer")),
+        })?;
+        let import_name = self.instruction(import)?;
+        let module = match import_name.arg_val.as_ref() {
+            Some(Value::String(module)) => module.as_str(),
+            _ => return Err(fail("invalid import module; expected a string")),
         };
-        let import_name = self.instrs.get(import)?;
-        let module = import_name
-            .arg_val
-            .as_ref()
-            .map_or_else(|| operand_text(import_name), ToString::to_string);
-        let module = module.strip_suffix(" + eager").unwrap_or(&module);
-        let from_list = self.instrs.get(from)?.arg_val.as_ref();
+        if level == 0 || !module.is_empty() {
+            PythonEmitter::guard_dotted_name(module)?;
+        }
+        let mut budget = AstBudget::new();
+        budget.collection_items(
+            1,
+            size_of::<Stmt>() + size_of::<ImportAlias>() + module.len(),
+        )?;
+        let from_list = match self.instruction(from)?.arg_val.as_ref() {
+            Some(Value::Tuple(names)) if !names.is_empty() => Some(names.as_slice()),
+            None => None,
+            _ => return Err(fail("invalid import from-list; expected a nonempty tuple")),
+        };
         let mut cur = self.skip_ops(import + 1, end, &[Op::EXTENDED_ARG]);
         if cur >= end {
-            return None;
+            return Ok(None);
         }
-        if cur + 1 < end
+        let star_end = if self.op(cur) == Some(Op::IMPORT_STAR) {
+            Some(cur + 1)
+        } else if cur + 1 < end
             && self.op(cur) == Some(Op::CALL_INTRINSIC_1)
             && self.arg(cur) == Some(2)
             && self.op(cur + 1) == Some(Op::POP_TOP)
         {
-            return Some((
+            Some(cur + 2)
+        } else {
+            None
+        };
+        if let Some(next) = star_end {
+            if !matches!(from_list, Some([Some(Value::String(star))]) if star == "*") {
+                return Err(fail("invalid wildcard import"));
+            }
+            return Ok(Some((
                 import_from(
                     module,
                     level,
@@ -326,35 +356,75 @@ impl StructuralDecompiler<'_> {
                         as_name: None,
                     }],
                 ),
-                cur + 2,
-            ));
+                next,
+            )));
         }
-        if from_list.is_none() {
-            if self.op(cur).is_some_and(is_store) {
-                let target = operand_text(self.instrs.get(cur)?);
-                let root = module.split('.').next()?;
-                return Some((
-                    import_statement(module, (target != root).then_some(target)),
-                    cur + 1,
-                ));
+        let Some(from_list) = from_list else {
+            if level != 0 {
+                return Err(fail("relative import requires a from-list"));
             }
-            return self.try_dotted_import(module, cur, end);
-        }
+            if self.op(cur).is_some_and(is_store) {
+                let target = operand_name(self.instruction(cur)?);
+                PythonEmitter::guard_identifier(target)?;
+                let root = module.split_once('.').map_or(module, |(root, _)| root);
+                let alias = (!self.import_name_matches(root, target)).then_some(target);
+                budget.collection_items(1, alias.map_or(0, str::len))?;
+                return Ok(Some((
+                    import_statement(module, alias.map(str::to_owned)),
+                    cur + 1,
+                )));
+            }
+            return self.try_dotted_import(module, cur, end, &mut budget);
+        };
+        budget.collection_items(from_list.len(), size_of::<ImportAlias>())?;
         let mut names = Vec::new();
-        while cur + 1 < end
-            && self.op(cur) == Some(Op::IMPORT_FROM)
-            && self.op(cur + 1).is_some_and(is_store)
-        {
-            let name = operand_text(self.instrs.get(cur)?);
-            let stored = operand_text(self.instrs.get(cur + 1)?);
+        for name in from_list {
+            let Some(Value::String(name)) = name else {
+                return Err(fail("invalid import name; expected a string"));
+            };
+            PythonEmitter::guard_identifier(name)?;
+            if cur >= end || self.op(cur) != Some(Op::IMPORT_FROM) {
+                return Err(fail("IMPORT_FROM does not match its from-list"));
+            }
+            let imported = operand_name(self.instruction(cur)?);
+            PythonEmitter::guard_identifier(imported)?;
+            if !self.import_name_matches(name, imported) {
+                return Err(fail("IMPORT_FROM does not match its from-list"));
+            }
+            let store = self.skip_ops(cur + 1, end, &[Op::EXTENDED_ARG]);
+            if store >= end || !self.op(store).is_some_and(is_store) {
+                return Err(fail("IMPORT_FROM is missing its binding"));
+            }
+            let stored = operand_name(self.instruction(store)?);
+            PythonEmitter::guard_identifier(stored)?;
+            let alias = (stored != imported).then_some(stored);
+            budget.collection_items(1, name.len() + alias.map_or(0, str::len))?;
             names.push(ImportAlias {
-                as_name: (stored != name).then_some(stored),
-                name,
+                as_name: alias.map(str::to_owned),
+                name: name.clone(),
             });
-            cur = self.skip_ops(cur + 2, end, &[Op::EXTENDED_ARG]);
+            cur = self.skip_ops(store + 1, end, &[Op::EXTENDED_ARG]);
         }
-        (cur < end && self.op(cur) == Some(Op::POP_TOP))
-            .then(|| (import_from(module, level, names), cur + 1))
+        if cur >= end || self.op(cur) != Some(Op::POP_TOP) {
+            return Err(fail("unterminated from-import"));
+        }
+        Ok(Some((import_from(module, level, names), cur + 1)))
+    }
+
+    fn import_name_matches(&self, name: &str, decoded: &str) -> bool {
+        // The from-list retains the original spelling, while IMPORT_FROM and
+        // an unaliased store apply the enclosing class's private-name mangling.
+        name == decoded
+            || (name.starts_with("__")
+                && !name.ends_with("__")
+                && self.private_scope.is_some_and(|class| {
+                    let class = class.trim_start_matches('_');
+                    !class.is_empty()
+                        && decoded
+                            .strip_prefix('_')
+                            .and_then(|name| name.strip_prefix(class))
+                            == Some(name)
+                }))
     }
 
     fn try_dotted_import(
@@ -362,35 +432,44 @@ impl StructuralDecompiler<'_> {
         module: &str,
         mut index: usize,
         end: usize,
-    ) -> Option<(Stmt, usize)> {
+        budget: &mut AstBudget,
+    ) -> Recognition<Stmt> {
         let mut attributes = module.split('.').skip(1).peekable();
         while let Some(attribute) = attributes.next() {
-            let ins = self.instrs.get(index)?;
-            if index >= end || ins.op_code != Op::IMPORT_FROM || operand_text(ins) != attribute {
-                return None;
+            if index >= end || self.op(index) != Some(Op::IMPORT_FROM) {
+                return Ok(None);
+            }
+            let imported = operand_name(self.instruction(index)?);
+            PythonEmitter::guard_identifier(imported)?;
+            if imported != attribute {
+                return Err(fail("IMPORT_FROM does not match its dotted module"));
             }
             index = self.skip_ops(index + 1, end, &[Op::EXTENDED_ARG]);
             if attributes.peek().is_none() {
-                return (index + 1 < end
+                if index + 1 < end
                     && self.op(index).is_some_and(is_store)
-                    && self.op(index + 1) == Some(Op::POP_TOP))
-                .then(|| {
-                    (
-                        import_statement(module, self.instrs.get(index).map(operand_text)),
+                    && self.op(index + 1) == Some(Op::POP_TOP)
+                {
+                    let alias = operand_name(self.instruction(index)?);
+                    PythonEmitter::guard_identifier(alias)?;
+                    budget.collection_items(1, alias.len())?;
+                    return Ok(Some((
+                        import_statement(module, Some(alias.to_owned())),
                         index + 2,
-                    )
-                });
+                    )));
+                }
+                return Ok(None);
             }
             if index + 1 >= end
                 || !(self.op(index) == Some(Op::LEGACY_ROT_TWO)
                     || (self.op(index) == Some(Op::SWAP) && self.arg(index) == Some(2)))
                 || self.op(index + 1) != Some(Op::POP_TOP)
             {
-                return None;
+                return Ok(None);
             }
             index = self.skip_ops(index + 2, end, &[Op::EXTENDED_ARG]);
         }
-        None
+        Ok(None)
     }
 }
 
@@ -405,7 +484,7 @@ fn import_statement(module: &str, as_name: Option<String>) -> Stmt {
 
 fn import_from(module: &str, level: i32, names: Vec<ImportAlias>) -> Stmt {
     Stmt::ImportFromStmt {
-        module: Some(module.to_owned()),
+        module: (!module.is_empty()).then(|| module.to_owned()),
         names,
         level,
     }
