@@ -1,16 +1,15 @@
-# pycrv
+# pycrv: Python .pyc decompiler and bytecode verifier
 
-**A native Rust decompiler and verifier for CPython 3.8–3.15 bytecode.**
+pycrv is a Rust command-line tool and library that decompiles Python `.pyc` files into readable `.py` source for CPython 3.8–3.15.
 
-<p align="center">
-  <img alt="Rust 1.85+" src="https://img.shields.io/badge/Rust-1.85%2B-CE412B">
-  <img alt="CPython 3.8–3.15" src="https://img.shields.io/badge/CPython-3.8%E2%80%933.15-3776AB">
-  <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey">
-</p>
+[![CI status](https://github.com/plfj/pycrv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/plfj/pycrv/actions/workflows/ci.yml)
+[![Rust 1.85 or later](https://img.shields.io/badge/Rust-1.85%2B-CE412B)](#requirements)
+[![CPython 3.8–3.15](https://img.shields.io/badge/CPython-3.8%E2%80%933.15-3776AB)](#supported-versions)
+[![Windows, Linux, and macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#setup-and-build)
 
-pycrv reads a `.pyc` file, reconstructs Python source, and can check the result by recompiling it with the matching CPython interpreter. The identity check compares normalized instructions and code-object metadata recursively, so a change inside a function or comprehension can fail the check even when the module's instructions match.
+Use it on Windows, Linux, or macOS to recover source, inspect Python bytecode control flow, and check whether the recovered source recompiles to matching bytecode. The identity check covers nested code objects, so it can detect differences inside functions and comprehensions even when the module's instructions match.
 
-The name combines `pyc` for Python bytecode, `r` for Rust, and `rv` for reverse engineering.
+[Decompile a `.pyc` file](#quick-start) · [Supported CPython versions](#supported-versions) · [CLI commands](#cli-reference) · [Bytecode verification](#verification-guide) · [Rust library](#using-the-rust-library) · [FAQ](#faq)
 
 ## Original author and attribution
 
@@ -18,23 +17,27 @@ The name combines `pyc` for Python bytecode, `r` for Rust, and `rv` for reverse 
 
 ## Quick start
 
-Use Rust 1.85 or later and install the CPython version that produced your input. Follow [Setup and build](#setup-and-build) to make that interpreter available to pycrv. From the repository root:
+### Decompile a `.pyc` file to Python source
+
+Install [Rust and a matching CPython interpreter](#setup-and-build), plus [GNU Make and Bash](#requirements) for the commands below. The interpreter must match the version and magic number of your `.pyc` file. Clone the repository, then replace `input.pyc` with the path to your compiled file:
 
 ```sh
-cargo build --locked --all-features
-cargo run -- decompile input.pyc -o recovered.py
-cargo run -- compare input.pyc recovered.py
+git clone https://github.com/plfj/pycrv.git
+cd pycrv
+make build
+make run ARGS="decompile input.pyc -o recovered.py"
+make run ARGS="compare input.pyc recovered.py"
 ```
 
-`compare` checks bytecode identity without running either program. For a trusted input, add `--verify` to `decompile` to report bytecode identity alongside a comparison of the programs' output and exit status. See the [verification guide](#verification-guide) for how to read both results.
+The [`decompile`](#decompile) command writes the recovered Python source to `recovered.py`. The [`compare`](#compare) command recompiles it and checks [bytecode identity](#bytecode-identity) without running either program. For a trusted input, add `--verify` to `decompile` to also compare the programs' output and exit status.
 
-Use `make build` for the debug build if you have Make installed. If you don't have a `.pyc` file yet, the [worked example](#worked-example) creates one from scratch.
+To try pycrv without an existing `.pyc`, follow the [worked example](#worked-example). If GNU Make or Bash is unavailable, [build and run with Cargo instead](#build-with-cargo-instead).
 
 ## Table of contents
 
 1. [Overview](#overview)
 2. [Design goals](#design-goals)
-3. [Supported versions](#supported-versions)
+3. [Supported CPython versions](#supported-versions)
 4. [Feature matrix](#feature-matrix)
 5. [How it works](#how-it-works)
 6. [Core data model](#core-data-model)
@@ -43,8 +46,8 @@ Use `make build` for the debug build if you have Make installed. If you don't ha
 9. [Requirements](#requirements)
 10. [Setup and build](#setup-and-build)
 11. [Build from source](#build-from-source)
-12. [CLI reference](#cli-reference)
-13. [Verification guide](#verification-guide)
+12. [Command-line reference](#cli-reference)
+13. [Bytecode and execution verification](#verification-guide)
 14. [Interpreter resolution](#interpreter-resolution)
 15. [Performance](#performance)
 16. [Troubleshooting](#troubleshooting)
@@ -60,9 +63,11 @@ Use `make build` for the debug build if you have Make installed. If you don't ha
 
 Different source files can compile to identical bytecode. pycrv reconstructs source from the instructions, symbolic stack, and exception-handling layout, then uses the compiler to check the reconstruction. The normalized bytecode comparison is the acceptance criterion for identity.
 
-For a single file, use `decompile` to recover source, `compare` to check it, or `inspect` to see the bytecode's basic blocks and exception ranges summarized. For a directory, `batch` reports which files can be decompiled and emitted. The same decoder, decompiler, emitter, and comparer are available as a [Rust library](#using-the-rust-library).
+For a single file, use [`decompile`](#decompile) to recover source, [`compare`](#compare) to check it, or [`inspect`](#inspect) to summarize the bytecode's basic blocks and exception ranges. For a directory, [`batch`](#batch) reports which `.pyc` files can be decompiled and emitted. The same decoder, decompiler, emitter, and comparer are available as a [Rust library](#using-the-rust-library).
 
 Bytecode retains information such as literal values, local and closure names, and nested code objects. Comments, whitespace, and some source-level choices are lost during compilation. A successful `compare` establishes identity under the [comparison rules](#bytecode-identity) even when the recovered text looks different.
+
+The name combines `pyc` for Python bytecode, `r` for Rust, and `rv` for reverse engineering.
 
 ## Design goals
 
@@ -73,7 +78,7 @@ Bytecode retains information such as literal values, local and closure names, an
 
 ## Supported versions
 
-The magic number is the little-endian integer in the first two bytes of a `.pyc` header. The recognized versions all use a standard 16-byte header before the marshal payload.
+pycrv supports CPython 3.8 through 3.15 bytecode. The magic number in the `.pyc` header identifies the bytecode format and lets pycrv select a matching interpreter. The version table shows the first two bytes of that magic as a little-endian integer. The listed versions use a standard [16-byte header](#appendix-c-magic-numbers-and-bytecode-headers) before the marshal payload.
 
 | CPython | Magic (decimal) | Unix command | Windows command | Bytecode notes |
 |---|---:|---|---|---|
@@ -288,7 +293,7 @@ Pass `None` as the third argument to `compare` to load the original on demand. F
 | Stable Rust with Cargo | Building from source. The crate uses edition 2024 and declares Rust 1.85 as its minimum. [`rust-toolchain.toml`](rust-toolchain.toml) selects stable with `rustfmt` and Clippy for contributors. |
 | Native linker and platform SDK | Linking the executable. Use the MSVC build tools on Windows, Xcode command-line tools on macOS, or a suitable C toolchain on Linux. |
 | Matching CPython | Loading `.pyc`, compiling `.py`, or running either verification check. Install an interpreter for each bytecode version you use. |
-| Make | Optional, for the [Makefile](Makefile) shortcuts. Cargo can run either build directly. |
+| GNU Make and Bash | For the [Makefile commands](#build-with-make). Optional when using Cargo directly. |
 
 The Rust executable uses CPython as a subprocess. Execution verification needs a writable temporary directory for the candidate. No Python development SDK or packages from PyPI are required. A prebuilt executable still needs CPython to process inputs.
 
@@ -371,16 +376,38 @@ git clone https://github.com/plfj/pycrv.git
 cd pycrv
 ```
 
-Run one of these commands from the checkout root. The paths assume Cargo's default target directory:
+### Build with Make
 
-| Profile | Cargo command | Make command | Executable (add `.exe` on Windows) |
-|---|---|---|---|
-| Debug | `cargo build --locked --all-features` | `make build` | `target/debug/pycrv` |
-| Release | `cargo build --release --locked --all-features` | `make release` | `target/release/pycrv` |
+With GNU Make and Bash installed, run these commands from the checkout root:
 
-`--locked` uses the checked-in `Cargo.lock` and prevents Cargo from changing it. `cargo run -- <command>` builds and runs the debug binary directly; use `cargo run --release -- <command>` for the optimized profile. Use `cargo install --path . --locked` to install the executable under Cargo's bin directory (normally `~/.cargo/bin`). `cargo clean` removes Cargo build artifacts.
+```sh
+make build
+make run ARGS="--help"
+```
+
+Use `make release` for an optimized build. The debug and release executables are `target/debug/pycrv` and `target/release/pycrv` by default; add `.exe` on Windows.
+
+Use `make test` to run the tests, `make ci` for all local checks, `make help` to list targets, or `make clean` to remove build artifacts.
+
+### Build with Cargo instead
+
+If GNU Make or Bash is unavailable, run the equivalent commands directly:
+
+```sh
+cargo build --locked --all-features
+cargo run -- decompile input.pyc -o recovered.py
+cargo run -- compare input.pyc recovered.py
+```
+
+For an optimized build, use `cargo build --release --locked --all-features`. The `--locked` flag uses the checked-in `Cargo.lock` and prevents Cargo from changing it.
 
 Cargo builds for the host by default. If you set `--target` for a different architecture or ABI, provide that Rust target and its linker, and look under `target/<target-triple>/<profile>/` for the executable. The destination also needs the matching CPython at runtime.
+
+### Install pycrv
+
+From the checkout root, use `make install` to install or replace the `pycrv` executable. The Cargo alternative is `cargo install --path . --locked`.
+
+Make sure Cargo's bin directory (normally `~/.cargo/bin`) is on `PATH`, then run `pycrv --help` or use the [CLI commands](#cli-reference) from any directory. A matching CPython interpreter is still required to process input files.
 
 ## CLI reference
 
@@ -604,7 +631,7 @@ time ./target/release/pycrv decompile input.pyc -o recovered.py
 |---|---|
 | Cargo is missing or too old for edition 2024 | Check `rustc --version` and `cargo --version`. If you use rustup, update the stable toolchain with `rustup update stable`. |
 | Linker is missing (`cc`, `link.exe`, or a platform SDK) | Install the native tools listed in [Setup and build](#setup-and-build) for the architecture Cargo is targeting. |
-| `make` is missing | Use the Cargo commands in [Build from source](#build-from-source). |
+| `make` is missing | [Build with Cargo instead](#build-with-cargo-instead). |
 | `could not find CPython X.Y` | Check that `pythonX.Y --version` (Unix) or `py -X.Y --version` (Windows) reports the intended interpreter. The error lists failed candidates. |
 | `no marshal code object found` | Check the file's [magic](#appendix-c-magic-numbers-and-bytecode-headers) and use the interpreter that produced it. A stripped header may be recoverable; a truncated or incompatible payload can still fail. |
 | Unsupported opcode or stack error | Record the CPython version, code-object name, and opcode or offset from the error. If the file loads, run `inspect` to see its top-level control flow and exception scopes. |
@@ -632,35 +659,41 @@ cargo run -- compare input.pyc recovered.py
 
 For a report, include the CPython version and magic, the command that failed, and the first mismatch or error. If possible, reduce the input to a short source file that produces the same bytecode shape and include the `py_compile` command and any optimization flags needed to reproduce it.
 
+Use the [GitHub issue tracker](https://github.com/plfj/pycrv/issues) to report incorrect output, verification mismatches, or crashes.
+
 ## FAQ
 
-**Can pycrv recover comments and original formatting?**
+### What is a Python `.pyc` file?
 
-No. A `.pyc` does not store comments or the source text. Local names can be recovered when present in `co_varnames`; syntax that left no trace in the code object cannot be recovered uniquely.
+A `.pyc` contains compiled Python bytecode and code-object metadata. CPython commonly caches these files in `__pycache__`; for example, `example.cpython-314.pyc` is a cache file for `example.py` from CPython 3.14. Check the [header magic](#appendix-c-magic-numbers-and-bytecode-headers) to confirm the bytecode format before choosing an interpreter.
 
-**Can I decompile a `.py` file?**
+### Can pycrv recover the original Python source exactly?
 
-Yes. For example, `cargo run -- decompile example.py -o recovered.py` compiles the input with the default interpreter from [Interpreter resolution](#interpreter-resolution) first.
+pycrv reconstructs readable source from the information in the code object, including local names when present in `co_varnames`. A `.pyc` does not store the original source text, comments, or formatting. Use [`compare`](#compare) to check whether the reconstructed source compiles to matching bytecode.
 
-**Can I check bytecode without executing the program?**
+### Which Python versions does pycrv support?
 
-Yes. `decompile`, `inspect`, and `compare` read or compile code objects without running them. `verify` and `decompile --verify` explicitly run the original and recovered programs.
+pycrv supports [CPython 3.8–3.15](#supported-versions). It requires a CPython interpreter with the same bytecode magic as the input file. Python 2 and PyPy bytecode are outside that compatibility range.
 
-**What about optimized bytecode?**
+### Can I decompile a `.py` file?
 
-Use the same CPython version and [optimization level](#optimized-bytecode) for recompilation. If the compiler removed instructions, the decompiler can only use the information that remains in the code object.
+Yes. `cargo run -- decompile example.py -o recovered.py` compiles the input with the first supported CPython interpreter found by [interpreter resolution](#interpreter-resolution) and then decompiles the resulting code object.
 
-**Can I use the decoder and decompiler from another Rust crate?**
+### Can I compare Python bytecode without executing the program?
 
-Yes. Add a path dependency on the checkout and use the [Rust library example](#using-the-rust-library) to load a code object, decompile it, and check the result.
+Yes. [`compare`](#compare) recompiles the recovered source and compares code objects without executing either program. [`verify`](#verify) and `decompile --verify` also run the original and recovered programs. A `verify` exit status of `0` means both [checks](#the-two-checks) passed.
 
-**Does a successful `verify` exit status guarantee bytecode identity?**
+### Can I decompile a directory of `.pyc` files?
 
-Yes, under the normalization rules above. `verify` returns `0` only if both the execution and bytecode checks match.
+Run [`batch`](#batch) to check which `.pyc` files in a directory tree can be decompiled. To save the recovered source for each file, use the `decompile -o` loops in the same section.
 
-**Does this support PyPy or Python 2?**
+### Can I decompile `.pyc` files compiled with `-O` or `-OO`?
 
-The supported bytecode dialects are CPython 3.8–3.15.
+When checking recovered source, use the same CPython version and [optimization level](#optimized-bytecode) to recompile it. Source information discarded by the compiler, such as docstrings under `-OO`, cannot be recovered from the remaining bytecode.
+
+### Can I use pycrv as a Rust library?
+
+Yes. Add a path dependency on the checkout and follow the [Rust library example](#using-the-rust-library) to load a Python code object, decompile it, and check the result from your own crate.
 
 ## Appendix A: Context-manager protocols
 
@@ -813,7 +846,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 
 In PowerShell, set `$env:RUSTDOCFLAGS = "-D warnings"` before running `cargo doc --locked --all-features --no-deps`.
 
-The [CI workflow](.github/workflows/ci.yml) runs format, lint, and documentation checks on Linux. It runs the Rust tests and both verification checks on a CPython 3.13 fixture on Linux, Windows, and macOS, and repeats them with CPython 3.15 on Linux. When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
+The [CI workflow](.github/workflows/ci.yml) runs format, lint, documentation, and dependency checks on Ubuntu. Nine parallel jobs run the Rust tests and verify a compiled fixture on Ubuntu, Windows, and macOS, each with CPython 3.13, 3.14, and 3.15. When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
 
 ## License
 

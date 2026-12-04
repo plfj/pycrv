@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Python bytecode decompilation and verification in Rust"
+description = "Rust Python bytecode decompiler and verifier for CPython 3.8–3.15 .pyc files"
 repository = "https://github.com/plfj/pycrv"
 readme = "README.md"
-keywords = ["python", "bytecode", "decompiler", "cli", "reverse-engineering"]
+keywords = ["python", "bytecode", "decompiler", "pyc", "reverse-engineering"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["/.github/", "/.githooks/", "/docker/", "/AGENTS.md", "/Makefile"]
 
