@@ -846,7 +846,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 
 In PowerShell, set `$env:RUSTDOCFLAGS = "-D warnings"` before running `cargo doc --locked --all-features --no-deps`.
 
-The [CI workflow](.github/workflows/ci.yml) runs format, lint, documentation, and dependency checks on Ubuntu. Nine parallel jobs run the Rust tests and verify a compiled fixture on Ubuntu, Windows, and macOS, each with CPython 3.13, 3.14, and 3.15. When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
+The [CI workflow](.github/workflows/ci.yml) runs format, lint, documentation, and dependency checks on Ubuntu. The test matrix runs Rust tests and verifies a compiled fixture with CPython 3.13, 3.14, and 3.15 on Ubuntu (x64 and ARM64), Windows (x64 and ARM64), and macOS (Apple silicon and Intel). When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
 
 ## License
 
