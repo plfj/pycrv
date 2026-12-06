@@ -209,7 +209,8 @@ impl AstBudget {
                 self.charge(op.len())?;
                 self.expr(operand, next)
             }
-            Expr::YieldFromExpr { value: operand }
+            Expr::LineBreakExpr { value: operand }
+            | Expr::YieldFromExpr { value: operand }
             | Expr::AwaitExpr { value: operand }
             | Expr::StarredExpr { value: operand }
             | Expr::DoubleStarredExpr { value: operand } => self.expr(operand, next),

@@ -129,8 +129,17 @@ impl StructuralDecompiler<'_> {
             }
             next += 1;
         }
+        let iterator = stack.pop()?;
+        let iterator = if index >= 2
+            && matches!(self.op(index - 1), Some(Op::GET_ITER | Op::GET_AITER))
+            && matches!(iterator, Expr::NameExpr { .. })
+        {
+            self.preserve_comprehension_line(index - 2, iterator)
+        } else {
+            iterator
+        };
         let expression = self
-            .comprehension_parts(header, exhausted, stack.pop()?)?
+            .comprehension_parts(header, exhausted, iterator)?
             .into_expression(kind, &self.code.name)?;
         Ok(Some((expression, next)))
     }
@@ -168,6 +177,7 @@ impl StructuralDecompiler<'_> {
         outer_iter: Expr,
     ) -> DecodeResult<ComprehensionParts> {
         let (mut clause, mut cursor) = self.comprehension_clause(header, end, outer_iter)?;
+        let mut operand_start = cursor;
         let mut clauses = Vec::new();
         let mut inner = SymbolicStack::default();
         let mut statements = Vec::new();
@@ -178,7 +188,9 @@ impl StructuralDecompiler<'_> {
                 Op::FOR_ITER | Op::GET_ANEXT => {
                     clauses.push(clause);
                     header = cursor;
-                    (clause, cursor) = self.comprehension_clause(header, end, inner.pop()?)?;
+                    let iterator = self.preserve_comprehension_line(operand_start, inner.pop()?);
+                    (clause, cursor) = self.comprehension_clause(header, end, iterator)?;
+                    operand_start = cursor;
                 }
                 Op::YIELD_VALUE | Op::LIST_APPEND | Op::SET_ADD | Op::MAP_ADD => {
                     let element = Box::new(inner.pop()?);
@@ -218,12 +230,18 @@ impl StructuralDecompiler<'_> {
                     } else if Op::is_conditional_jump(op) {
                         let (condition, threaded, next) =
                             self.comprehension_filter(cursor, header, end, &mut inner)?;
+                        let condition = if threaded {
+                            self.preserve_comprehension_line(operand_start, condition)
+                        } else {
+                            condition
+                        };
                         clause.filters.push(condition);
                         clause
                             .filter_threaded
                             .get_or_insert_with(Vec::new)
                             .push(threaded);
                         cursor = next;
+                        operand_start = next;
                     } else {
                         self.execute_instruction(cursor, &mut inner, &mut statements)?;
                         if !statements.is_empty() {
@@ -241,6 +259,35 @@ impl StructuralDecompiler<'_> {
             "comprehension '{}' has no element expression",
             self.code.name
         )))
+    }
+
+    fn preserve_comprehension_line(&self, start: usize, value: Expr) -> Expr {
+        let (Some(first), Some(previous)) = (
+            self.instrs.get(start),
+            start
+                .checked_sub(1)
+                .and_then(|index| self.instrs.get(index)),
+        ) else {
+            return value;
+        };
+        // On one line, CPython can fuse the first load with the previous local
+        // operation, changing whether the loaded reference is borrowed.
+        if self.version >= (3, 14)
+            && first.starts_line.is_some()
+            && !first.is_jump_target
+            && first.op_name == "LOAD_FAST_BORROW"
+            && first.offset != previous.offset
+            && matches!(previous.op_name.as_str(), "STORE_FAST" | "LOAD_FAST")
+            && [first, previous]
+                .iter()
+                .all(|ins| ins.op_arg.is_some_and(|slot| (0..16).contains(&slot)))
+        {
+            Expr::LineBreakExpr {
+                value: Box::new(value),
+            }
+        } else {
+            value
+        }
     }
 
     fn comprehension_clause(

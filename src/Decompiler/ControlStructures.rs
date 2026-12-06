@@ -6,7 +6,7 @@ use std::ops::{Range, RangeInclusive};
 use super::instruction_execution::{compare, compare_operator, unary};
 use super::structural_decompiler::{
     DecodeResult, LoopRegion, MAX_DEPTH, Recognition, StructuralDecompiler, call_operand, constant,
-    fail, is_jump, is_store,
+    fail, is_jump, is_store, return_stmt,
 };
 use super::symbolic_stack::SymbolicStack;
 use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
@@ -792,12 +792,61 @@ impl StructuralDecompiler<'_> {
         }
         stack.pop_count(operands)?;
         let then_body = self.decompile_range(body_start..then_end, &mut stack.clone())?;
+        let joins_return = self.version >= (3, 14)
+            && next == other_start
+            && stack.count() == 0
+            && matches!(
+                then_body.as_slice(),
+                [Stmt::ReturnStmt {
+                    from_return_const: false,
+                    ..
+                }]
+            )
+            && self.same_return_line(body_start..then_end, other_start..end);
+        if joins_return {
+            next = end;
+        }
         let else_body = if other_start < next {
             self.decompile_range(other_start..next, &mut stack.clone())?
         } else {
             Vec::new()
         };
+        if joins_return {
+            if let (
+                [Stmt::ReturnStmt { value: if_true, .. }],
+                [
+                    Stmt::ReturnStmt {
+                        value: if_false,
+                        from_return_const: false,
+                    },
+                ],
+            ) = (then_body.as_slice(), else_body.as_slice())
+            {
+                let value = |arm: &Option<Box<Expr>>| {
+                    arm.as_deref().cloned().unwrap_or_else(|| constant(None))
+                };
+                let expr = ternary(test, value(if_true), value(if_false));
+                return Ok(Some((return_stmt(expr, false), next)));
+            }
+        }
         Ok(Some((if_stmt(test, then_body, else_body), next)))
+    }
+
+    fn same_return_line(&self, then: Range<usize>, otherwise: Range<usize>) -> bool {
+        let Some((left, right)) = self
+            .last_branch_instruction(then)
+            .zip(self.last_branch_instruction(otherwise))
+        else {
+            return false;
+        };
+        // All copies of a conditional expression's RETURN_VALUE refer to the
+        // same return statement. Independent returns can have different joins.
+        self.op(left) == Some(Op::RETURN_VALUE)
+            && self.op(right) == Some(Op::RETURN_VALUE)
+            && !self.returns_borrowed_local(right)
+            && self
+                .source_line_at(left)
+                .is_some_and(|line| self.source_line_at(right) == Some(line))
     }
 
     fn explicit_else_continue(

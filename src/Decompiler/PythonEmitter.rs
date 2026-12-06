@@ -920,6 +920,12 @@ impl PythonEmitter {
                 self.sb.push_str(name)?;
             }
             E::AssertionErrorExpr => self.sb.push_str("AssertionError")?,
+            E::LineBreakExpr { value } => {
+                self.sb.push_str("(\n")?;
+                self.write_indentation(self.indent + 1)?;
+                self.write_expr(value, 1, depth)?;
+                self.sb.push(')')?;
+            }
             E::UnaryExpr { op, operand } => {
                 if !matches!(op.as_str(), "+" | "-" | "~" | "not") {
                     return Err(invalid_operator());
@@ -1596,6 +1602,7 @@ impl PythonEmitter {
             E::ConstantExpr { .. }
             | E::NameExpr { .. }
             | E::AssertionErrorExpr
+            | E::LineBreakExpr { .. }
             | E::ListExpr { .. }
             | E::TupleExpr { .. }
             | E::DictExpr { .. }

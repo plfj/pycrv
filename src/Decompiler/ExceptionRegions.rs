@@ -50,6 +50,7 @@ struct FinallyCopy {
     after: usize,
     overrides_return: bool,
     duplicated_return: Option<FinallyExit>,
+    shared_tail_body: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,7 +135,7 @@ impl StructuralDecompiler<'_> {
             return Ok(None);
         };
         self.active_handlers.insert(handler);
-        let finally = self.read_finally_range(exceptional, false, stack);
+        let finally = self.read_finally_body(exceptional, Some(&copy), stack);
         self.active_handlers.remove(&handler);
         let mut statements = vec![attach_finally(body, finally?)];
         if let Some(tail) = trailing {
@@ -401,10 +402,8 @@ impl StructuralDecompiler<'_> {
             });
         let continuation = if normal_return { else_body.pop() } else { None };
         let finally_body = if let Some(finally) = finally {
-            let (handler_end, body) = self.read_finally_body(finally, stack)?;
-            next = self
-                .after_finally_copy(next, end, finally + 1..handler_end)
-                .unwrap_or(next);
+            let (body, resume) = self.read_connected_finally(finally, next, end, stack)?;
+            next = resume;
             if next == finally {
                 next = self.skip_handler_end(self.handler_limit(finally)).min(end);
             }
@@ -858,11 +857,9 @@ impl StructuralDecompiler<'_> {
             else_body = self.synthesize_dead_else(&body, &handlers.clauses)?;
         }
         let finally_body = if let Some(finally) = finally_region {
-            let (handler_end, finally_body) = self.read_finally_body(finally, stack)?;
-            next = self
-                .after_finally_copy(next, end, finally + 1..handler_end)
-                .unwrap_or(next);
-            Some(finally_body)
+            let (body, resume) = self.read_connected_finally(finally, next, end, stack)?;
+            next = resume;
+            Some(body)
         } else {
             None
         };
@@ -933,7 +930,6 @@ impl StructuralDecompiler<'_> {
             mut body_end,
         } = region;
         let exceptional = self.finally_range(handler);
-        let finally_body = self.read_finally_range(exceptional.clone(), false, stack)?;
         let handler_offset = self.instruction(handler)?.offset;
         let boundaries: Vec<_> = self
             .code
@@ -959,6 +955,7 @@ impl StructuralDecompiler<'_> {
                 normal = Some(copy);
             }
         }
+        let finally_body = self.read_finally_body(exceptional.clone(), normal.as_ref(), stack)?;
         let copies = self.inlined_finally_returns(
             boundaries.into_iter(),
             index..body_end,
@@ -991,13 +988,40 @@ impl StructuralDecompiler<'_> {
 
     fn read_finally_body(
         &mut self,
-        handler: usize,
+        exceptional: Range<usize>,
+        normal: Option<&FinallyCopy>,
         stack: &SymbolicStack,
-    ) -> DecodeResult<(usize, Vec<Stmt>)> {
-        let range = self.finally_range(handler);
-        let end = range.end;
-        let body = self.read_finally_range(range, false, stack)?;
-        Ok((end, body))
+    ) -> DecodeResult<Vec<Stmt>> {
+        if let Some(body) = normal.and_then(|copy| copy.shared_tail_body.clone()) {
+            self.decompile_range(body, &mut stack.clone())
+        } else {
+            self.read_finally_range(exceptional, false, stack)
+        }
+    }
+
+    fn read_connected_finally(
+        &mut self,
+        handler: usize,
+        normal: usize,
+        end: usize,
+        stack: &SymbolicStack,
+    ) -> DecodeResult<(Vec<Stmt>, usize)> {
+        let exceptional = self.finally_range(handler);
+        let next = self.after_finally_copy(normal, end, exceptional.clone());
+        let copy = if next.is_none() && self.version >= (3, 14) {
+            self.match_finally_copy(normal, end, exceptional.clone(), false)
+                .filter(|copy| copy.shared_tail_body.is_some())
+        } else {
+            None
+        };
+        let next = next
+            .or_else(|| {
+                copy.as_ref()
+                    .map(|copy| self.follow_finally_jump(copy.after, end))
+            })
+            .unwrap_or(normal);
+        let body = self.read_finally_body(exceptional, copy.as_ref(), stack)?;
+        Ok((body, next))
     }
 
     fn finally_range(&self, handler: usize) -> Range<usize> {
@@ -1237,6 +1261,7 @@ impl StructuralDecompiler<'_> {
         let mut other = self.skip_transparent(exceptional.start, exceptional.end);
         let mut overrides_return = false;
         let mut duplicated_return: Option<FinallyExit> = None;
+        let mut shared_tail_end = None;
         let mut offsets = BTreeMap::new();
         let mut jumps = Vec::new();
         while other < exceptional.end {
@@ -1287,7 +1312,15 @@ impl StructuralDecompiler<'_> {
                 if resumes_pending {
                     overrides_return = true;
                 } else if actual.op_code != expected.op_code {
-                    return None;
+                    if legacy || self.version < (3, 14) || shared_tail_end.is_some() {
+                        return None;
+                    }
+                    let (resume, tail_end) =
+                        self.match_finally_shared_tail(next, limit, other..exceptional.end)?;
+                    shared_tail_end = Some(tail_end);
+                    next = self.skip_transparent(next + 1, limit);
+                    other = resume;
+                    continue;
                 } else if let Some(target) = self.target(other) {
                     jumps.push((target, self.target(next)?));
                 } else if actual.arg_repr != expected.arg_repr {
@@ -1316,11 +1349,66 @@ impl StructuralDecompiler<'_> {
                 return None;
             }
         }
+        if shared_tail_end.is_some_and(|tail_end| tail_end != next) {
+            return None;
+        }
         Some(FinallyCopy {
             after: next,
             overrides_return,
             duplicated_return,
+            shared_tail_body: shared_tail_end.map(|_| normal.start..next),
         })
+    }
+
+    fn match_finally_shared_tail(
+        &self,
+        jump: usize,
+        limit: usize,
+        exceptional: Range<usize>,
+    ) -> Option<(usize, usize)> {
+        // A normal finalizer can join both arms of a conditional expression before
+        // its final store or call. The exceptional copy can inline that shared
+        // suffix into each arm and end both arms with RERAISE 0.
+        if self.op(jump) != Some(Op::JUMP_FORWARD)
+            || self.op(exceptional.end) != Some(Op::RERAISE)
+            || self.arg(exceptional.end) != Some(0)
+        {
+            return None;
+        }
+        let fallthrough = self.skip_transparent(jump + 1, limit);
+        let join = self
+            .target(jump)
+            .filter(|&join| fallthrough < join && join < limit)?;
+        let mut actual = self.skip_transparent(join, limit);
+        let mut other = exceptional.start;
+        for _ in 0..MAX_DEPTH {
+            if other >= exceptional.end {
+                break;
+            }
+            let expected = self.instrs.get(other)?;
+            if expected.op_code == Op::RERAISE && expected.op_arg == Some(0) {
+                let resume = self.skip_transparent(other + 1, exceptional.end);
+                return (resume < exceptional.end && actual > join && !expected.is_jump_target)
+                    .then_some((resume, actual));
+            }
+            let ins = self.instrs.get(actual).filter(|_| actual < limit)?;
+            if ins.op_code != expected.op_code
+                || ins.op_arg != expected.op_arg
+                || ins.arg_repr != expected.arg_repr
+                || expected.target_offset.is_some()
+                || !BytecodeComparer::values_equal(
+                    ins.arg_val.as_ref(),
+                    expected.arg_val.as_ref(),
+                    0,
+                )
+                .is_ok_and(|equal| equal)
+            {
+                break;
+            }
+            actual = self.skip_transparent(actual + 1, limit);
+            other = self.skip_transparent(other + 1, exceptional.end);
+        }
+        None
     }
 
     fn normal_finally_exit(
@@ -1831,7 +1919,9 @@ impl StructuralDecompiler<'_> {
                 .filter(|_| popped_exception)
                 .and_then(|range| self.match_finally_copy(next, bound, range.clone(), legacy))
                 .and_then(|copy| {
-                    self.constant_finally_return(next, &copy, bound, false)
+                    // A clause that runs the finalizer before its next dispatch, rather
+                    // than jumping to the normal copy, can also be returning None.
+                    self.constant_finally_return(next, &copy, bound, self.version >= (3, 14))
                         .or_else(|| {
                             self.pending_finally_return(&copy, bound)
                                 .filter(|_| stack.count() > outer_stack.count())

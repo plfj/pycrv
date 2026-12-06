@@ -106,6 +106,11 @@ pub enum ExprNode {
     },
     /// Reference to the built-in assertion exception.
     AssertionErrorExpr,
+    /// Expression that must start on a new source line to preserve compilation.
+    LineBreakExpr {
+        /// Expression after the line break.
+        value: Box<Self>,
+    },
     /// Unary operation.
     UnaryExpr {
         /// Operator spelling.

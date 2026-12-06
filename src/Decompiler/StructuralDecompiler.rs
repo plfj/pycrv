@@ -163,7 +163,13 @@ impl<'a> StructuralDecompiler<'a> {
         let mut budget = AstBudget::new();
         budget.statements(&statements)?;
         self.preserve_unreachable_else(&mut statements, &mut budget)?;
-        if self.version >= (3, 12) {
+        // Starting in 3.14, independent returns and arms of one return can
+        // compile differently. Resolve them using line information at the branch.
+        if self.version >= (3, 12)
+            && (self.version < (3, 14)
+                || self.code.name == "<lambda>"
+                || self.instrs.iter().all(|ins| ins.starts_line.is_none()))
+        {
             self.merge_trailing_conditional_return(&mut statements)?;
         }
         self.append_unused_name_references(&mut statements, &mut budget)?;
@@ -663,17 +669,21 @@ pub(super) fn expression_name(expr: &Expr) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
 
     use super::{
         Expr, Instruction, MAX_DEPTH, Op, PythonCodeObject, Stmt, StructuralDecompiler, Value,
     };
     use crate::ast::ast_budget::MAX_AST_BYTES;
+    use crate::core::py_bridge::PyBridge;
+    use crate::core::python_locator::PythonLocator;
     use crate::decompiler::python_emitter::PythonEmitter;
     use crate::decompiler::symbolic_stack::SymbolicStack;
     use crate::model::exception_table_entry::ExceptionTableEntry;
     use crate::model::fail_fast_exception::FailFastException;
     use crate::model::frozen_set_value::FrozenSetValue;
+    use crate::verification::bytecode_comparer::BytecodeComparer;
 
     fn instruction(offset: i32, op_code: i32, target_offset: Option<i32>) -> Instruction {
         Instruction {
@@ -723,6 +733,60 @@ mod tests {
             exception_table: Vec::new(),
             nested_codes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn roundtrips_cpython_314_finalizers_returns_and_comprehensions() {
+        let path = Path::new("roundtrip.py");
+        let version = Some("3.14");
+        if PythonLocator::find(path, version).is_err() {
+            return;
+        }
+        let source = r"def handled(value):
+    try:
+        return work(value)
+    except ValueError:
+        return None
+    finally:
+        cleanup(value)
+
+def finalized(value):
+    try:
+        work(value)
+    except ValueError:
+        handle(value)
+    finally:
+        result = apply(value if value else 0)
+    return result
+
+def nested_return(first, second):
+    if first:
+        return 1
+    return [2 if second else 3]
+
+def nested_comprehension(data):
+    return {
+        key: [(x, y)
+              for x in values
+              for y in values
+              if x != y
+              if (x + y) % 2 == 0]
+        for key, values in data.items()
+        if values
+    }
+
+def generated(values):
+    return (item * 2 for item in values
+            if item % 2 == 0)
+";
+        let original = PyBridge::load_source(source, version).expect("compile fixture");
+        let statements = StructuralDecompiler::new(&original)
+            .decompile()
+            .expect("decompile fixture");
+        let recovered = PythonEmitter::emit(&statements).expect("emit recovered source");
+        let diff = BytecodeComparer::compare(path, &recovered, Some(&original))
+            .expect("recompile recovered source");
+        assert!(diff.is_identical, "{:#?}\n{recovered}", diff.discrepancies);
     }
 
     #[test]
