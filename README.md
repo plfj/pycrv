@@ -387,6 +387,8 @@ make run ARGS="--help"
 
 Use `make release` for an optimized build. The debug and release executables are `target/debug/pycrv` and `target/release/pycrv` by default; add `.exe` on Windows.
 
+Use `make -jN <target>` to set the build job limit. For example, `make -j4 build` allows up to four parallel jobs. Make and Cargo share the limit across targets, such as `make -j4 ci`. For a serial build, use `make -j1 build` with GNU Make 4.2 or later, or `cargo build -j1 --locked --all-features` with older versions of Make.
+
 Use `make test` to run the tests, `make ci` for all local checks, `make help` to list targets, or `make clean` to remove build artifacts.
 
 ### Build with Cargo instead
@@ -400,6 +402,8 @@ cargo run -- compare input.pyc recovered.py
 ```
 
 For an optimized build, use `cargo build --release --locked --all-features`. The `--locked` flag uses the checked-in `Cargo.lock` and prevents Cargo from changing it.
+
+With Cargo directly, use `-jN` as well, for example `cargo build -j4 --locked --all-features`. Cargo uses its default job count when you omit the option.
 
 Cargo builds for the host by default. If you set `--target` for a different architecture or ABI, provide that Rust target and its linker, and look under `target/<target-triple>/<profile>/` for the executable. The destination also needs the matching CPython at runtime.
 
