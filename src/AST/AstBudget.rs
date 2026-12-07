@@ -201,6 +201,7 @@ impl AstBudget {
         match expr {
             Expr::ConstantExpr { value } => self.value(value.as_ref(), next),
             Expr::NameExpr { name } => self.charge(name.len()),
+            Expr::AnnotationSourceExpr { source } => self.charge(source.0.len()),
             Expr::AttributeExpr { target, attribute } => {
                 self.charge(attribute.len())?;
                 self.expr(target, next)
@@ -241,6 +242,7 @@ impl AstBudget {
             Expr::ListExpr { elements }
             | Expr::TupleExpr { elements }
             | Expr::SetExpr { elements }
+            | Expr::TemplateStrExpr { parts: elements }
             | Expr::JoinedStrExpr { parts: elements } => self.expressions(elements, next),
             Expr::TernaryExpr {
                 condition,
@@ -284,14 +286,8 @@ impl AstBudget {
                 clauses,
             } => self.comprehension([value.as_ref(), key.as_ref()], clauses, next),
             Expr::YieldExpr { value } => self.expressions(value.as_deref(), next),
-            Expr::FormattedValueExpr {
-                value,
-                conversion,
-                format_spec,
-            } => {
-                self.charge(conversion.as_ref().map_or(0, String::len))?;
-                self.expr(value, next)?;
-                self.expressions(format_spec.as_deref(), next)
+            Expr::FormattedValueExpr { .. } | Expr::InterpolationExpr { .. } => {
+                self.formatted_field(expr, next)
             }
             Expr::LambdaExpr { parameters, body } => {
                 self.parameters(parameters, next)?;
@@ -343,6 +339,30 @@ impl AstBudget {
             Expr::GenericBaseExpr { type_params } => self.type_parameters(type_params, next),
             Expr::NullMarkerExpr | Expr::AssertionErrorExpr => Ok(()),
         }
+    }
+
+    fn formatted_field(&mut self, expr: &Expr, depth: usize) -> Result<(), FailFastException> {
+        let (conversion, spec) = match expr {
+            Expr::FormattedValueExpr {
+                value,
+                conversion,
+                format_spec,
+            } => {
+                self.expr(value, depth)?;
+                (conversion, format_spec)
+            }
+            Expr::InterpolationExpr {
+                source,
+                conversion,
+                format_spec,
+            } => {
+                self.charge(source.0.len())?;
+                (conversion, format_spec)
+            }
+            _ => return Err(FailFastException::new("expected a formatted field", None)),
+        };
+        self.charge(conversion.as_ref().map_or(0, String::len))?;
+        self.expressions(spec.as_deref(), depth)
     }
 
     fn statement(&mut self, stmt: &Stmt, depth: usize) -> Result<(), FailFastException> {

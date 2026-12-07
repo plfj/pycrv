@@ -18,6 +18,15 @@ path = "src/lib.rs"
 name = "pycrv"
 path = "src/Program.rs"
 
+[dependencies]
+unicode-ident = "1.0.27"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+interprocess = "2.4.11"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

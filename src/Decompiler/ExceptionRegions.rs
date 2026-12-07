@@ -106,7 +106,9 @@ impl StructuralDecompiler<'_> {
         let mut body = Vec::new();
         let mut trailing = None;
         let next = if let Some(exit) = copy.duplicated_return {
-            body.push(self.finally_exit_statement(exit, &mut stack.clone())?);
+            if self.code.name != "<module>" {
+                body.push(self.finally_exit_statement(exit, &mut stack.clone())?);
+            }
             after
         } else if copy.after == handler {
             if let Some(value) = self.discarded_finally_literal()? {
@@ -931,7 +933,7 @@ impl StructuralDecompiler<'_> {
         } = region;
         let exceptional = self.finally_range(handler);
         let handler_offset = self.instruction(handler)?.offset;
-        let boundaries: Vec<_> = self
+        let mut boundaries: Vec<_> = self
             .code
             .exception_table
             .iter()
@@ -955,6 +957,45 @@ impl StructuralDecompiler<'_> {
                 normal = Some(copy);
             }
         }
+        // Loading a return literal does not need a protected range. A branch
+        // can therefore jump past an inlined return into an unprotected copy.
+        if let Some((boundary, copy)) = (index..body_end)
+            .rev()
+            .filter(|&i| self.op(i).is_some_and(Op::is_conditional_jump))
+            .filter_map(|i| self.target(i))
+            .filter(|&target| body_end < target && target < limit)
+            .take(MAX_DEPTH)
+            .find_map(|target| {
+                let early = normal.as_ref().and_then(|copy| {
+                    self.constant_finally_return(body_end, copy, target, true)
+                        .filter(|exit| self.skip_transparent(exit.after, target) == target)
+                });
+                if early.is_none() {
+                    self.match_duplicated_finally_return(
+                        body_end..target,
+                        exceptional.clone(),
+                        false,
+                    )?;
+                }
+                let copy = self
+                    .match_finally_copy(target, limit, exceptional.clone(), false)
+                    .or_else(|| {
+                        self.match_duplicated_finally_return(
+                            target..limit,
+                            exceptional.clone(),
+                            false,
+                        )
+                    })?;
+                Some((target, copy))
+            })
+        {
+            boundaries.push(body_end);
+            body_end = boundary;
+            normal = Some(copy);
+        }
+        let normal = normal.or_else(|| {
+            self.match_duplicated_finally_return(body_end..limit, exceptional.clone(), false)
+        });
         let finally_body = self.read_finally_body(exceptional.clone(), normal.as_ref(), stack)?;
         let copies = self.inlined_finally_returns(
             boundaries.into_iter(),
@@ -968,9 +1009,14 @@ impl StructuralDecompiler<'_> {
         let mut next = body_end;
         if let Some(copy) = normal {
             next = copy.after;
-            if let Some(exit) = self.constant_finally_return(body_end, &copy, limit, false) {
-                body.push(self.finally_exit_statement(exit, &mut body_stack)?);
-                next = exit.after;
+            if let Some(exit) = copy
+                .duplicated_return
+                .or_else(|| self.constant_finally_return(body_end, &copy, limit, false))
+            {
+                if self.code.name != "<module>" {
+                    body.push(self.finally_exit_statement(exit, &mut body_stack)?);
+                }
+                next = next.max(exit.after);
             } else if let Some(exit) = self
                 .pending_finally_return(&copy, limit)
                 .filter(|_| body_stack.count() > stack.count())
@@ -1236,7 +1282,7 @@ impl StructuralDecompiler<'_> {
         mut exceptional: Range<usize>,
         legacy: bool,
     ) -> Option<FinallyCopy> {
-        if self.version < (3, 10) || self.code.name == "<module>" {
+        if self.version < (3, 10) {
             return None;
         }
         if self.op(exceptional.end) == Some(Op::RERAISE)
@@ -1278,11 +1324,15 @@ impl StructuralDecompiler<'_> {
                 if match_duplicated_return
                     && expected.op_code == Op::RERAISE
                     && expected.op_arg.unwrap_or_default() == 0
-                    && actual.starts_line.is_none()
                 {
                     // Some finalizers end each normal arm with the pending literal.
                     // Each corresponding exceptional arm resumes the active exception.
                     if let Some(after) = self.constant_return_end(next, limit) {
+                        if !(actual.starts_line.is_none()
+                            || (self.code.name == "<module>" && actual.arg_val.is_none()))
+                        {
+                            return None;
+                        }
                         if let Some(previous) = duplicated_return {
                             if !self.same_inline_return(
                                 next,
@@ -1514,19 +1564,36 @@ impl StructuralDecompiler<'_> {
         exceptional: &Range<usize>,
         legacy: bool,
     ) -> FinallyExits {
-        boundaries
-            .filter(|index| range.contains(index))
-            .filter_map(|index| {
-                let start = if legacy { index + 1 } else { index };
-                let copy =
-                    self.match_finally_copy(start, range.end, exceptional.clone(), legacy)?;
-                let exit = self
-                    .active_finally_exit(copy.after, range.end)
-                    .or_else(|| self.constant_finally_return(index, &copy, range.end, true))
-                    .or_else(|| self.pending_finally_return(&copy, range.end))?;
-                (exit.after > index).then_some((index, exit))
-            })
-            .collect()
+        let boundaries = boundaries
+            .filter(|i| range.contains(i))
+            .collect::<BTreeSet<_>>();
+        let mut boundaries = boundaries.into_iter().peekable();
+        let mut exits = BTreeMap::new();
+        while let Some(index) = boundaries.next() {
+            let start = index + usize::from(legacy);
+            let exit = self
+                .match_finally_copy(start, range.end, exceptional.clone(), legacy)
+                .and_then(|copy| {
+                    self.active_finally_exit(copy.after, range.end)
+                        .or_else(|| self.constant_finally_return(index, &copy, range.end, true))
+                        .or_else(|| self.pending_finally_return(&copy, range.end))
+                })
+                .or_else(|| {
+                    let limit = boundaries.peek().copied().unwrap_or(range.end);
+                    let copy = self.match_duplicated_finally_return(
+                        start..limit,
+                        exceptional.clone(),
+                        legacy,
+                    )?;
+                    let mut exit = copy.duplicated_return?;
+                    exit.after = copy.after;
+                    Some(exit)
+                });
+            if let Some(exit) = exit.filter(|exit| exit.after > index) {
+                exits.insert(index, exit);
+            }
+        }
+        exits
     }
 
     fn after_finally_copy(
@@ -2215,6 +2282,7 @@ impl StructuralDecompiler<'_> {
             });
         let pending = copy.as_ref().and_then(|copy| {
             copy.duplicated_return
+                .filter(|_| self.code.name != "<module>")
                 .or_else(|| self.constant_finally_return(body_end, copy, handler, false))
                 .or_else(|| self.pending_finally_return(copy, handler))
         });
@@ -2293,10 +2361,22 @@ impl StructuralDecompiler<'_> {
                 .unwrap_or(handler_end)
         } else {
             if self.op(normal) == Some(Op::LEGACY_CALL_FINALLY)
+                && self.target(normal) == Some(handler)
                 && self.code.name != "<module>"
-                && body_stack.count() > stack.count()
             {
-                body.push(return_stmt(body_stack.pop()?, false));
+                let completion = self.skip_transparent(normal + 1, handler);
+                if let Some(after) = self.constant_return_end(completion, handler) {
+                    body.push(self.finally_exit_statement(
+                        FinallyExit {
+                            completion,
+                            after,
+                            kind: ExitKind::ConstantReturn,
+                        },
+                        &mut body_stack,
+                    )?);
+                } else if body_stack.count() > stack.count() {
+                    body.push(return_stmt(body_stack.pop()?, false));
+                }
             }
             handler_end
         };

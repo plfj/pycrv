@@ -523,7 +523,7 @@ pycrv inspect input.pyc
 
 The behavioral result describes those executions only. The verifier runs the candidate from a temporary file and the subprocesses inherit stdin, so paths and input streams can affect the outcome. Each invocation has a 60-second timeout, with up to 8 MiB of stdout and 1 MiB of stderr. A timeout or output-limit error counts as an operational error. These limits apply to the direct invocation; programs can start processes that outlive it.
 
-`decompile --verify` and `verify` require both checks to pass. Use `compare` to check bytecode identity without executing the programs.
+`decompile --verify` and `verify` require both checks to pass and a standard header on `.pyc` input. Use `compare` to check bytecode identity without executing the programs, including for headerless bytecode.
 
 ### Bytecode identity
 

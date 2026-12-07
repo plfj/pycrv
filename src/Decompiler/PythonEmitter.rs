@@ -830,8 +830,8 @@ impl PythonEmitter {
         let mut chars = name.chars();
         chars
             .next()
-            .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
-            && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+            .is_some_and(|ch| ch == '_' || unicode_ident::is_xid_start(ch))
+            && chars.all(unicode_ident::is_xid_continue)
             && !matches!(
                 name,
                 "False"
@@ -920,12 +920,6 @@ impl PythonEmitter {
                 self.sb.push_str(name)?;
             }
             E::AssertionErrorExpr => self.sb.push_str("AssertionError")?,
-            E::LineBreakExpr { value } => {
-                self.sb.push_str("(\n")?;
-                self.write_indentation(self.indent + 1)?;
-                self.write_expr(value, 1, depth)?;
-                self.sb.push(')')?;
-            }
             E::UnaryExpr { op, operand } => {
                 if !matches!(op.as_str(), "+" | "-" | "~" | "not") {
                     return Err(invalid_operator());
@@ -1028,12 +1022,16 @@ impl PythonEmitter {
             | E::GeneratorExpr { .. } => {
                 self.write_collection(expr, depth)?;
             }
-            E::NamedExpr { .. }
+            E::AnnotationSourceExpr { .. }
+            | E::LineBreakExpr { .. }
+            | E::NamedExpr { .. }
             | E::LambdaExpr { .. }
             | E::YieldExpr { .. }
             | E::YieldFromExpr { .. }
             | E::AwaitExpr { .. }
             | E::FormattedValueExpr { .. }
+            | E::TemplateStrExpr { .. }
+            | E::InterpolationExpr { .. }
             | E::StarredExpr { .. }
             | E::DoubleStarredExpr { .. }
             | E::JoinedStrExpr { .. } => self.write_special_expr(expr, my_prec, depth)?,
@@ -1111,6 +1109,17 @@ impl PythonEmitter {
     ) -> Result<(), FailFastException> {
         use ExprNode as E;
         match expr {
+            E::AnnotationSourceExpr { source } => {
+                self.sb.push('(')?;
+                self.sb.push_str(&source.0)?;
+                self.sb.push(')')?;
+            }
+            E::LineBreakExpr { value } => {
+                self.sb.push_str("(\n")?;
+                self.write_indentation(self.indent + 1)?;
+                self.write_expr(value, 1, depth)?;
+                self.sb.push(')')?;
+            }
             E::NamedExpr { target, value } => {
                 self.sb.push('(')?;
                 self.write_expr(target, 2, depth)?;
@@ -1143,7 +1152,7 @@ impl PythonEmitter {
                 self.write_expr(value, 16, depth)?;
             }
             E::FormattedValueExpr { .. } => {
-                self.write_joined_str(std::slice::from_ref(expr), depth)?;
+                self.write_joined_str('f', std::slice::from_ref(expr), depth)?;
             }
             E::StarredExpr { value } => {
                 self.sb.push('*')?;
@@ -1153,7 +1162,8 @@ impl PythonEmitter {
                 self.sb.push_str("**")?;
                 self.write_expr(value, 1, depth)?;
             }
-            E::JoinedStrExpr { parts } => self.write_joined_str(parts, depth)?,
+            E::JoinedStrExpr { parts } => self.write_joined_str('f', parts, depth)?,
+            E::TemplateStrExpr { parts } => self.write_joined_str('t', parts, depth)?,
             _ => return Err(FailFastException::new("unexpected expression", None)),
         }
         Ok(())
@@ -1601,6 +1611,7 @@ impl PythonEmitter {
             E::CallExpr { .. } | E::SubscriptExpr { .. } | E::AttributeExpr { .. } => 16,
             E::ConstantExpr { .. }
             | E::NameExpr { .. }
+            | E::AnnotationSourceExpr { .. }
             | E::AssertionErrorExpr
             | E::LineBreakExpr { .. }
             | E::ListExpr { .. }
@@ -1616,6 +1627,7 @@ impl PythonEmitter {
             | E::DoubleStarredExpr { .. }
             | E::NamedExpr { .. }
             | E::FormattedValueExpr { .. }
+            | E::TemplateStrExpr { .. }
             | E::JoinedStrExpr { .. } => 17,
             _ => 0,
         }
@@ -1655,6 +1667,7 @@ impl PythonEmitter {
 
     fn write_joined_str(
         &mut self,
+        prefix: char,
         parts: &[ExprNode],
         depth: usize,
     ) -> Result<(), FailFastException> {
@@ -1678,7 +1691,7 @@ impl PythonEmitter {
             })
             // PEP 701 allows fields to reuse the enclosing quotes.
             .unwrap_or("\"");
-        self.sb.push('f')?;
+        self.sb.push(prefix)?;
         self.sb.push_str(delimiter)?;
         for part in rendered {
             match part {
@@ -1701,7 +1714,7 @@ impl PythonEmitter {
         rendered: &mut Vec<FStringPart<'a>>,
     ) -> Result<(), FailFastException> {
         guard_depth(depth)?;
-        let (value, conversion, spec) = match part {
+        let (value, source, conversion, spec) = match part {
             ExprNode::ConstantExpr {
                 value: Some(PythonValue::String(text)),
             } => {
@@ -1719,26 +1732,41 @@ impl PythonEmitter {
                 conversion,
                 format_spec,
             } => (
-                value.as_ref(),
+                Some(value.as_ref()),
+                None,
                 conversion.as_deref(),
                 format_spec.as_deref(),
             ),
-            value => (value, None, None),
+            ExprNode::InterpolationExpr {
+                source,
+                conversion,
+                format_spec,
+            } => (
+                None,
+                Some(source.0.as_str()),
+                conversion.as_deref(),
+                format_spec.as_deref(),
+            ),
+            value => (Some(value), None, None, None),
         };
         let field = self.sb.text.len();
         self.sb.push('{')?;
         let start = self.sb.text.len();
-        self.fstring_fields += 1;
-        let result = self.write_expr(value, 2, depth);
-        self.fstring_fields -= 1;
-        result?;
-        if self
-            .sb
-            .text
-            .get(start..)
-            .is_some_and(|text| text.starts_with('{'))
-        {
-            self.sb.insert_space(start)?;
+        if let Some(source) = source {
+            self.sb.push_str(source)?;
+        } else if let Some(value) = value {
+            self.fstring_fields += 1;
+            let result = self.write_expr(value, 2, depth);
+            self.fstring_fields -= 1;
+            result?;
+            if self
+                .sb
+                .text
+                .get(start..)
+                .is_some_and(|text| text.starts_with('{'))
+            {
+                self.sb.insert_space(start)?;
+            }
         }
         if let Some(conversion) = conversion {
             if !matches!(conversion, "s" | "r" | "a") {
@@ -2116,7 +2144,7 @@ mod tests {
         let mut emitter = PythonEmitter::default();
         // The staged fields need 18 bytes before the prefix or closing braces.
         emitter.sb.remaining = 17;
-        let result = emitter.write_joined_str(&[field(), field()], 0);
+        let result = emitter.write_joined_str('f', &[field(), field()], 0);
         assert!(result.is_err_and(|error| error.to_string().contains("source exceeds")));
         assert!(!emitter.sb.text.starts_with('f'));
     }

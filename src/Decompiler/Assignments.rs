@@ -414,17 +414,7 @@ impl StructuralDecompiler<'_> {
     fn import_name_matches(&self, name: &str, decoded: &str) -> bool {
         // The from-list retains the original spelling, while IMPORT_FROM and
         // an unaliased store apply the enclosing class's private-name mangling.
-        name == decoded
-            || (name.starts_with("__")
-                && !name.ends_with("__")
-                && self.private_scope.is_some_and(|class| {
-                    let class = class.trim_start_matches('_');
-                    !class.is_empty()
-                        && decoded
-                            .strip_prefix('_')
-                            .and_then(|name| name.strip_prefix(class))
-                            == Some(name)
-                }))
+        name == decoded || self.unmangle_private(decoded) == Some(name)
     }
 
     fn try_dotted_import(

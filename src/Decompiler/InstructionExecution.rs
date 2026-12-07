@@ -2,13 +2,16 @@
 
 use super::assignments::store_statement;
 use super::patterns::MAX_PATTERN_ITEMS;
+use super::python_emitter::PythonEmitter;
 use super::structural_decompiler::{
     DecodeResult, PLACEHOLDER, StructuralDecompiler, assignment, call_operand, constant, fail,
     is_none, name, operand_name, operand_text, return_stmt, starred, subscript,
 };
 use super::symbolic_stack::SymbolicStack;
 use crate::ast::ast_budget::AstBudget;
-use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
+use crate::ast::ast_nodes::{ExprNode as Expr, ExpressionSource, StmtNode as Stmt};
+use crate::core::py_bridge::PyBridge;
+use crate::model::fail_fast_exception::FailFastException;
 use crate::model::frozen_set_value::FrozenSetValue;
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::PythonValue as Value;
@@ -112,6 +115,8 @@ impl StructuralDecompiler<'_> {
             | Op::BUILD_STRING => {
                 Self::execute_format(ins, stack)?;
             }
+            Op::BUILD_INTERPOLATION => self.execute_interpolation(ins, stack)?,
+            Op::BUILD_TEMPLATE => Self::execute_template(stack)?,
             Op::KW_NAMES
             | Op::CALL
             | Op::LEGACY_CALL_FUNCTION_KW
@@ -195,14 +200,14 @@ impl StructuralDecompiler<'_> {
     ) -> DecodeResult<()> {
         let statement = match ins.op_code {
             Op::STORE_ATTR => {
-                let target = attribute(stack.pop()?, operand_text(ins));
+                let target = attribute(stack.pop()?, self.attribute_spelling(operand_name(ins)));
                 store_statement(target, stack.pop()?)
             }
             Op::STORE_SUBSCR => {
                 let key = stack.pop()?;
                 let target = subscript(stack.pop()?, key);
                 let value = stack.pop()?;
-                if let Some(annotation) = self.eager_annotation(&target, &value, statements) {
+                if let Some(annotation) = self.eager_annotation(&target, &value, statements)? {
                     annotation
                 } else {
                     store_statement(target, value)
@@ -215,7 +220,10 @@ impl StructuralDecompiler<'_> {
                 assignment(vec![target], stack.pop()?)
             }
             Op::DELETE_ATTR => Stmt::DeleteStmt {
-                targets: vec![attribute(stack.pop()?, operand_text(ins))],
+                targets: vec![attribute(
+                    stack.pop()?,
+                    self.attribute_spelling(operand_name(ins)),
+                )],
             },
             Op::DELETE_SUBSCR => {
                 let key = stack.pop()?;
@@ -270,6 +278,7 @@ impl StructuralDecompiler<'_> {
                         type_params,
                     },
                     Expr::FunctionExpr {
+                        name,
                         parameters,
                         body,
                         decorators,
@@ -278,7 +287,11 @@ impl StructuralDecompiler<'_> {
                         return_type,
                         ..
                     } => Stmt::FunctionDefStmt {
-                        name: target,
+                        name: if self.unmangle_private(&target) == Some(name.as_str()) {
+                            name
+                        } else {
+                            target
+                        },
                         parameters,
                         body,
                         decorators,
@@ -338,8 +351,15 @@ impl StructuralDecompiler<'_> {
             Op::LOAD_ATTR | Op::LOAD_GLOBAL => {
                 let (operand, has_call_slot) = call_operand(ins);
                 let expression = if ins.op_code == Op::LOAD_ATTR {
-                    attribute(stack.pop()?, operand)
+                    attribute(stack.pop()?, self.attribute_spelling(operand))
                 } else {
+                    // In a module or class suite an implicit lookup is LOAD_NAME,
+                    // unlike a function body or an inlined comprehension.
+                    if self.code.flags & 0x02 == 0 && !self.in_comprehension && !operand.is_empty()
+                    {
+                        self.global_reads
+                            .insert(operand_name(self.instruction(index)?));
+                    }
                     name(operand)
                 };
                 // Keep the implicit receiver/NULL slot with the callable until CALL.
@@ -354,15 +374,30 @@ impl StructuralDecompiler<'_> {
                 expression
             }
             Op::LOAD_SUPER_ATTR => {
-                if stack.count() < 3 {
-                    return Err(fail("LOAD_SUPER_ATTR with stack underflow"));
-                }
-                stack.pop_count(3)?;
-                let (attribute_name, is_method) = call_operand(ins);
-                if is_method {
+                let arg = ins
+                    .op_arg
+                    .filter(|&arg| arg >= 0)
+                    .ok_or_else(|| fail("invalid LOAD_SUPER_ATTR operand"))?;
+                let object = stack.pop()?;
+                let class = stack.pop()?;
+                let super_fn = stack.pop()?;
+                let arguments = if arg & 2 != 0 {
+                    vec![class, object]
+                } else {
+                    Vec::new()
+                };
+                let expr = attribute(
+                    call(super_fn, arguments, vec![]),
+                    self.attribute_spelling(operand_name(ins)),
+                );
+                if arg & 1 != 0 {
+                    if self.version >= (3, 13) {
+                        stack.push_checked(expr)?;
+                        return stack.push_checked(Expr::NullMarkerExpr);
+                    }
                     stack.push_checked(Expr::NullMarkerExpr)?;
                 }
-                attribute(call(name("super"), vec![], vec![]), attribute_name)
+                expr
             }
             _ => name(text()),
         };
@@ -712,6 +747,83 @@ impl StructuralDecompiler<'_> {
             }
         };
         stack.push_checked(expr)
+    }
+
+    fn execute_interpolation(
+        &self,
+        ins: &Instruction,
+        stack: &mut SymbolicStack,
+    ) -> DecodeResult<()> {
+        let arg = ins
+            .op_arg
+            .filter(|&arg| (2..=15).contains(&arg) && arg & 2 != 0)
+            .ok_or_else(|| fail("invalid BUILD_INTERPOLATION operand"))?;
+        let format_spec = if arg & 1 != 0 {
+            Some(Box::new(stack.pop()?))
+        } else {
+            None
+        };
+        let Expr::ConstantExpr {
+            value: Some(Value::String(source)),
+        } = stack.pop()?
+        else {
+            return Err(fail("template interpolation source is not a string"));
+        };
+        let value = PythonEmitter::emit_expr(&stack.pop()?)?;
+        let matches =
+            PyBridge::validate_expression(&self.code.python_version, &source, Some(&value))
+                .map_err(|error| {
+                    FailFastException::new(
+                        "could not recover template interpolation",
+                        Some(Box::new(error)),
+                    )
+                })?;
+        if !matches {
+            return Err(fail(
+                "template interpolation source does not match its value",
+            ));
+        }
+        stack.push_checked(Expr::InterpolationExpr {
+            source: ExpressionSource(source),
+            conversion: conversion(arg >> 2),
+            format_spec,
+        })
+    }
+
+    fn execute_template(stack: &mut SymbolicStack) -> DecodeResult<()> {
+        let fields = match stack.pop()? {
+            Expr::TupleExpr { elements } => elements,
+            Expr::ConstantExpr {
+                value: Some(Value::Tuple(items)),
+            } if items.is_empty() => Vec::new(),
+            _ => return Err(fail("template interpolations are not a tuple")),
+        };
+        let Expr::ConstantExpr {
+            value: Some(Value::Tuple(strings)),
+        } = stack.pop()?
+        else {
+            return Err(fail("template text is not a tuple"));
+        };
+        if strings.len() != fields.len() + 1 {
+            return Err(fail("template text and interpolation counts differ"));
+        }
+        let mut parts = Vec::new();
+        for (text, field) in strings
+            .into_iter()
+            .zip(fields.into_iter().map(Some).chain([None]))
+        {
+            if !matches!(text, Some(Value::String(_) | Value::SurrogateString(_))) {
+                return Err(fail("template text is not a string"));
+            }
+            parts.push(constant(text));
+            if let Some(field) = field {
+                if !matches!(field, Expr::InterpolationExpr { .. }) {
+                    return Err(fail("invalid template interpolation"));
+                }
+                parts.push(field);
+            }
+        }
+        stack.push_checked(Expr::TemplateStrExpr { parts })
     }
 
     fn execute_pattern(&self, ins: &Instruction, stack: &mut SymbolicStack) -> DecodeResult<()> {

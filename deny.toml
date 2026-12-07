@@ -5,6 +5,11 @@ yanked = "deny"
 [licenses]
 version = 2
 allow = ["Apache-2.0"]
+exceptions = [
+    { allow = ["0BSD"], crate = "doctest-file" },
+    { allow = ["0BSD"], crate = "recvmsg" },
+    { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+]
 
 [bans]
 multiple-versions = "warn"

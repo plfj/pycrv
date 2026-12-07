@@ -46,6 +46,9 @@ pub struct StructuralDecompiler<'a> {
     pub(super) cleared_fast_vars: BTreeSet<String>,
     pub(super) active_kw_names: Option<Vec<String>>,
     pub(super) private_scope: Option<&'a str>,
+    pub(super) private_attributes: &'a [Option<Value>],
+    pub(super) in_comprehension: bool,
+    pub(super) global_reads: BTreeSet<&'a str>,
     pub(super) type_params: Vec<TypeParameter>,
     pub(super) type_param_budget: AstBudget,
     pub(super) deferred_annotations: BTreeMap<i32, Annotation>,
@@ -82,6 +85,29 @@ impl<'a> StructuralDecompiler<'a> {
         // definition. Their nested functions inherit that private-name scope.
         let private_scope =
             (code.flags & 0x02 == 0 && !code.name.starts_with('<')).then_some(code.name.as_str());
+        let private_attributes = if version >= (3, 13) && private_scope.is_some() {
+            instrs
+                .windows(2)
+                .rev()
+                .find_map(|pair| {
+                    let [load, store] = pair else {
+                        return None;
+                    };
+                    match &load.arg_val {
+                        Some(Value::Tuple(items))
+                            if load.op_code == Op::LOAD_CONST
+                                && store.op_code == Op::STORE_NAME
+                                && operand_name(store) == "__static_attributes__" =>
+                        {
+                            Some(items.as_slice())
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
         Self {
             code,
             instrs,
@@ -96,6 +122,9 @@ impl<'a> StructuralDecompiler<'a> {
             cleared_fast_vars,
             active_kw_names: None,
             private_scope,
+            private_attributes,
+            in_comprehension: false,
+            global_reads: BTreeSet::new(),
             type_params: Vec::new(),
             type_param_budget: AstBudget::new(),
             deferred_annotations: BTreeMap::new(),
@@ -111,6 +140,7 @@ impl<'a> StructuralDecompiler<'a> {
         self.type_params.clear();
         self.type_param_budget = AstBudget::new();
         self.deferred_annotations.clear();
+        self.global_reads.clear();
         self.decompile_body().map_err(|error| {
             FailFastException::new(
                 format!("Error in code object '{}': {error}", self.code.name),
@@ -125,8 +155,17 @@ impl<'a> StructuralDecompiler<'a> {
         self.dead_branches = self.plan_dead_branches()?;
         let mut statements =
             self.decompile_range(0..self.instrs.len(), &mut SymbolicStack::default())?;
+        let declaration_position = if self.code.name == "<module>" {
+            module_preamble(&mut statements)
+        } else {
+            0
+        };
         let mut modified = BTreeSet::new();
-        let mut global_modified = BTreeSet::new();
+        let mut globals = self
+            .global_reads
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect::<BTreeSet<_>>();
         for ins in self.instrs {
             match ins.op_code {
                 Op::STORE_DEREF | Op::DELETE_DEREF => {
@@ -138,7 +177,7 @@ impl<'a> StructuralDecompiler<'a> {
                 Op::STORE_GLOBAL | Op::DELETE_GLOBAL => {
                     let name = operand_text(ins);
                     if !name.is_empty() {
-                        global_modified.insert(name);
+                        globals.insert(name);
                     }
                 }
                 _ => {}
@@ -152,11 +191,11 @@ impl<'a> StructuralDecompiler<'a> {
                 },
             );
         }
-        if !global_modified.is_empty() {
+        if !globals.is_empty() {
             statements.insert(
-                0,
+                declaration_position,
                 Stmt::GlobalStmt {
-                    names: global_modified.into_iter().collect(),
+                    names: globals.into_iter().collect(),
                 },
             );
         }
@@ -175,6 +214,30 @@ impl<'a> StructuralDecompiler<'a> {
         self.append_unused_name_references(&mut statements, &mut budget)?;
         AstBudget::new().statements(&statements)?;
         SyntheticCleanupPass::clean_statements(statements)
+    }
+
+    pub(super) fn unmangle_private<'name>(&self, name: &'name str) -> Option<&'name str> {
+        let class = self.private_scope?.trim_start_matches('_');
+        if class.is_empty() {
+            return None;
+        }
+        let original = name.strip_prefix('_')?.strip_prefix(class)?;
+        (original.starts_with("__") && !original.ends_with("__") && !original.contains('.'))
+            .then_some(original)
+    }
+
+    pub(super) fn attribute_spelling<'name>(&self, name: &'name str) -> &'name str {
+        self.unmangle_private(name)
+            // CPython sorts __static_attributes__ and retains the source spelling.
+            .filter(|&original| {
+                self.private_attributes
+                    .binary_search_by(|item| match item {
+                        Some(Value::String(attr)) => attr.as_str().cmp(original),
+                        _ => std::cmp::Ordering::Less,
+                    })
+                    .is_ok()
+            })
+            .unwrap_or(name)
     }
 
     fn merge_trailing_conditional_return(&self, statements: &mut Vec<Stmt>) -> DecodeResult<()> {
@@ -383,8 +446,8 @@ impl<'a> StructuralDecompiler<'a> {
             stack.push_checked(value)?;
             return Ok(next);
         }
-        if let Some((statement, next)) = self.try_loop(index, end, stack)? {
-            statements.push(statement);
+        if let Some((body, next)) = self.try_loop(index, end, stack)? {
+            statements.extend(body);
             return Ok(next);
         }
         if let Some((region, next)) = self.try_unprotected_finally(index, end, stack)? {
@@ -630,6 +693,39 @@ pub(super) const fn is_store(op: i32) -> bool {
     )
 }
 
+fn module_preamble(statements: &mut [Stmt]) -> usize {
+    let mut start = 0;
+    if let [first, next, ..] = statements {
+        if is_future_import(next) {
+            if let Stmt::AssignStmt { targets, value } = first {
+                if matches!(targets.as_slice(), [Expr::NameExpr { name }] if name == "__doc__")
+                    && matches!(
+                        value.as_ref(),
+                        Expr::ConstantExpr {
+                            value: Some(Value::String(_) | Value::SurrogateString(_))
+                        }
+                    )
+                {
+                    *first = Stmt::ExprStmt {
+                        expression: value.clone(),
+                    };
+                    start = 1;
+                }
+            }
+        }
+    }
+    start
+        + statements
+            .iter()
+            .skip(start)
+            .take_while(|stmt| is_future_import(stmt))
+            .count()
+}
+
+fn is_future_import(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::ImportFromStmt { module: Some(module), level: 0, .. } if module == "__future__")
+}
+
 pub(super) fn assignment(targets: Vec<Expr>, value: Expr) -> Stmt {
     Stmt::AssignStmt {
         targets,
@@ -737,12 +833,9 @@ mod tests {
 
     #[test]
     fn roundtrips_cpython_314_finalizers_returns_and_comprehensions() {
-        let path = Path::new("roundtrip.py");
-        let version = Some("3.14");
-        if PythonLocator::find(path, version).is_err() {
-            return;
-        }
-        let source = r"def handled(value):
+        assert_roundtrip(
+            "3.14",
+            r"def handled(value):
     try:
         return work(value)
     except ValueError:
@@ -778,7 +871,81 @@ def nested_comprehension(data):
 def generated(values):
     return (item * 2 for item in values
             if item % 2 == 0)
-";
+",
+        );
+    }
+
+    #[test]
+    fn roundtrips_cpython_314_cleanup_branches_and_source_expressions() {
+        assert_roundtrip(
+            "3.14",
+            r#""""Module docstring."""
+from __future__ import annotations
+
+label = "module"
+
+class Sample:
+    global label
+    value = label
+
+    def __read(self, items: list[int]) -> 'Result':
+        return t"{items[0]!r}: {1+2}"
+
+def read_label():
+    global label
+    return label
+
+def choose(flag):
+    try:
+        if flag:
+            return 1
+        return 2
+    finally:
+        if flag:
+            print("true")
+        else:
+            print("false")
+
+def mixed(a, b, c):
+    return (a or b) and c
+
+def first_truthy(items):
+    for item in items:
+        if item:
+            break
+    else:
+        return None
+    return item
+"#,
+        );
+    }
+
+    #[test]
+    fn roundtrips_legacy_conditional_returns() {
+        for version in ["3.8", "3.9"] {
+            assert_roundtrip(
+                version,
+                r"def choose(a, b, c, d):
+    return (a if b else c) if d else b
+
+def cleanup(flag):
+    try:
+        if flag:
+            return 1
+        return 2
+    finally:
+        print('cleanup')
+",
+            );
+        }
+    }
+
+    fn assert_roundtrip(version: &str, source: &str) {
+        let path = Path::new("roundtrip.py");
+        let version = Some(version);
+        if PythonLocator::find(path, version).is_err() {
+            return;
+        }
         let original = PyBridge::load_source(source, version).expect("compile fixture");
         let statements = StructuralDecompiler::new(&original)
             .decompile()
@@ -886,6 +1053,7 @@ def generated(values):
         let mut code = code(instructions);
         code.name = "f".to_owned();
         code.python_version = "3.11.0".to_owned();
+        code.flags = 0x03;
         code.names = vec!["removed".to_owned(), "live".to_owned()];
         code.constants = vec![None, Some(Value::Bool(false)), Some(Value::Integer(99))];
         let mut decoder = StructuralDecompiler::new(&code);
@@ -1210,6 +1378,7 @@ def generated(values):
             (Op::RERAISE, None, None),
         ]));
         code.name = String::from("f");
+        code.flags = 0x03;
         code.exception_table.push(ExceptionTableEntry {
             start: 0,
             end: 4,

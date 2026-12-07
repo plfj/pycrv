@@ -296,8 +296,12 @@ impl StructuralDecompiler<'_> {
                 else {
                     return Ok(None);
                 };
-                let nested = (index + 2..target.min(end))
-                    .find(|&i| self.short_circuit_jump(i, target).is_some());
+                let nested = (index + 2..=target.min(end)).find(|&i| {
+                    self.short_circuit_jump(i, target)
+                        .is_some_and(|(jump, after_pop)| {
+                            after_pop == target && self.op(jump) != self.op(index)
+                        })
+                });
                 if let Some(nested) = nested {
                     if let Ok(Some(right)) = self.evaluate_expression(index + 1..nested) {
                         return Ok(Some((
@@ -313,7 +317,7 @@ impl StructuralDecompiler<'_> {
         let resolved = self.resolve_forward_jump(target);
         let mut right_end = resolved;
         for candidate in right_start..resolved.min(end) {
-            if let Some((jump, _)) = self.short_circuit_jump(candidate, resolved) {
+            if let Some((jump, _)) = self.short_circuit_jump(candidate, end) {
                 if self.target(jump).is_some_and(|next| next > target) {
                     right_end = candidate;
                     break;
@@ -321,9 +325,14 @@ impl StructuralDecompiler<'_> {
             }
         }
         if resolved > end {
-            if self.op(end) != Some(Op::JUMP_FORWARD)
-                || self.target(end).map(|i| self.resolve_forward_jump(i)) != Some(resolved)
-            {
+            let shared_pop =
+                self.short_circuit_jump(end, self.instrs.len())
+                    .is_some_and(|(jump, after_pop)| {
+                        after_pop - 1 == resolved && self.target(jump).is_some_and(|i| i > resolved)
+                    });
+            let shared_jump = self.op(end) == Some(Op::JUMP_FORWARD)
+                && self.target(end).map(|i| self.resolve_forward_jump(i)) == Some(resolved);
+            if !shared_jump && !shared_pop {
                 return Ok(None);
             }
             right_end = end;
@@ -348,6 +357,14 @@ impl StructuralDecompiler<'_> {
     ) -> Recognition<Expr> {
         if stack.count() == 0 {
             return Ok(None);
+        }
+        if matches!(self.version, (3, 8 | 9)) && stack.count() == 1 {
+            if let Some((value, join)) =
+                self.legacy_conditional_return(index, end, stack.peek(0)?)?
+            {
+                stack.pop()?;
+                return Ok(Some((value, join)));
+            }
         }
         let (test, operands, yes, no) = if self.version == (3, 11) && self.code.name == "<lambda>" {
             // This compiler shares the final return between both expression arms.
@@ -378,6 +395,91 @@ impl StructuralDecompiler<'_> {
         };
         stack.pop_count(operands)?;
         Ok(Some((ternary(test, if_true, if_false), join)))
+    }
+
+    fn legacy_conditional_return(
+        &mut self,
+        index: usize,
+        end: usize,
+        test: &Expr,
+    ) -> DecodeResult<Option<(Expr, usize)>> {
+        let Some(op) = self.op(index).filter(|&op| Op::is_conditional_jump(op)) else {
+            return Ok(None);
+        };
+        let Some(other) = self.target(index).filter(|&i| index + 1 < i && i < end) else {
+            return Ok(None);
+        };
+        // 3.8 and 3.9 can share a return with one nested arm and copy it into the others.
+        let Some(join) = (index + 1..other).find_map(|i| {
+            (self.op(i) == Some(Op::JUMP_FORWARD))
+                .then(|| self.target(i))
+                .flatten()
+                .filter(|&join| {
+                    other < join && join < end && self.op(join) == Some(Op::RETURN_VALUE)
+                })
+        }) else {
+            return Ok(None);
+        };
+        let Some(if_true) = self.legacy_return_arm(index + 1..other, join, 0)? else {
+            return Ok(None);
+        };
+        let Some(if_false) = self.legacy_return_arm(other..join, join, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            ternary(branch_test(test.clone(), op, false), if_true, if_false),
+            join,
+        )))
+    }
+
+    fn legacy_return_arm(
+        &mut self,
+        range: Range<usize>,
+        join: usize,
+        depth: usize,
+    ) -> DecodeResult<Option<Expr>> {
+        if range.is_empty() || depth >= MAX_DEPTH {
+            return Ok(None);
+        }
+        let Some(branch) = range.clone().find(|&i| {
+            self.op(i)
+                .is_some_and(|op| is_jump(op) || is_terminal(op) || Op::is_conditional_jump(op))
+        }) else {
+            return if range.end == join {
+                self.evaluate_expression(range)
+            } else {
+                Ok(None)
+            };
+        };
+        let Some(op) = self.op(branch) else {
+            return Ok(None);
+        };
+        let Ok(Some(value)) = self.evaluate_expression(range.start..branch) else {
+            return Ok(None);
+        };
+        if Op::is_conditional_jump(op) {
+            let Some(other) = self
+                .target(branch)
+                .filter(|&i| branch + 1 < i && i < range.end)
+            else {
+                return Ok(None);
+            };
+            let Some(if_true) = self.legacy_return_arm(branch + 1..other, join, depth + 1)? else {
+                return Ok(None);
+            };
+            let Some(if_false) = self.legacy_return_arm(other..range.end, join, depth + 1)? else {
+                return Ok(None);
+            };
+            return Ok(Some(ternary(
+                branch_test(value, op, false),
+                if_true,
+                if_false,
+            )));
+        }
+        let completes_arm = self.skip_transparent(branch + 1, range.end) == range.end;
+        Ok((completes_arm
+            && (op == Op::RETURN_VALUE || (is_jump(op) && self.target(branch) == Some(join))))
+        .then_some(value))
     }
 
     pub(super) fn try_discarded_ternary(
@@ -1255,16 +1357,17 @@ impl StructuralDecompiler<'_> {
         index: usize,
         end: usize,
         stack: &mut SymbolicStack,
-    ) -> Recognition<Stmt> {
+    ) -> Recognition<Vec<Stmt>> {
         if let Some(region) = self.iterator_region(index, end) {
             if stack.count() > 0 {
                 return self.decompile_for(region, end, stack);
             }
         }
-        if let Some(result) = self.try_while(index, end, stack)? {
-            return Ok(Some(result));
-        }
-        self.try_while_true(index, end, stack)
+        let result = match self.try_while(index, end, stack)? {
+            Some(result) => Some(result),
+            None => self.try_while_true(index, end, stack)?,
+        };
+        Ok(result.map(|(statement, next)| (vec![statement], next)))
     }
 
     fn iterator_region(&self, index: usize, end: usize) -> Option<IteratorRegion> {
@@ -1315,7 +1418,7 @@ impl StructuralDecompiler<'_> {
         region: IteratorRegion,
         end: usize,
         stack: &mut SymbolicStack,
-    ) -> Recognition<Stmt> {
+    ) -> Recognition<Vec<Stmt>> {
         let IteratorRegion {
             header,
             binding,
@@ -1356,6 +1459,11 @@ impl StructuralDecompiler<'_> {
         if let Some(resume) = inlined {
             exit = resume;
         }
+        let moved_return = if !is_async && exit == normal_exit && inlined.is_none() {
+            self.moved_iterator_return(start..exhausted, latch, normal_exit..end)
+        } else {
+            None
+        };
         let iterator = Box::new(stack.pop()?);
         let body_end = if latch < exhausted
             && self
@@ -1372,7 +1480,7 @@ impl StructuralDecompiler<'_> {
             body: header,
             body_end,
             exit: Some(exit),
-            break_at: None,
+            break_at: moved_return.as_ref().map(|(marker, _)| *marker),
             iterator: true,
             inlined_break: inlined.is_some(),
         };
@@ -1380,7 +1488,9 @@ impl StructuralDecompiler<'_> {
         if matches!(body.last(), Some(Stmt::ContinueStmt)) {
             body.pop();
         }
-        let next = if let Some(latch) = outer_latch {
+        let next = if moved_return.is_some() {
+            end
+        } else if let Some(latch) = outer_latch {
             (normal_exit..end)
                 .find(|&i| {
                     self.target(i) == Some(latch)
@@ -1390,17 +1500,64 @@ impl StructuralDecompiler<'_> {
         } else {
             exit
         };
-        let else_body = self.decompile_range(normal_exit..next, &mut stack.clone())?;
-        Ok(Some((
-            Stmt::ForStmt {
-                target: Box::new(target),
-                iterator,
-                body,
-                else_body,
-                is_async,
-            },
-            next,
-        )))
+        let mut else_body = self.decompile_range(normal_exit..next, &mut stack.clone())?;
+        if moved_return.is_some() && !matches!(else_body.last(), Some(Stmt::ReturnStmt { .. })) {
+            else_body.push(return_stmt(constant(None), false));
+        }
+        let mut statements = vec![Stmt::ForStmt {
+            target: Box::new(target),
+            iterator,
+            body,
+            else_body,
+            is_async,
+        }];
+        if let Some((_, continuation)) = moved_return {
+            statements.extend(self.decompile_range(continuation, &mut stack.clone())?);
+        }
+        Ok(Some((statements, next)))
+    }
+
+    fn moved_iterator_return(
+        &self,
+        body: Range<usize>,
+        latch: usize,
+        exhausted: Range<usize>,
+    ) -> Option<(usize, Range<usize>)> {
+        let mut normal = self.skip_transparent(exhausted.start, exhausted.end);
+        if self.version == (3, 13) && self.op(normal) == Some(Op::POP_TOP) {
+            normal += 1;
+        }
+        let normal_line = self.instrs.get(normal)?.starts_line?;
+        let after = self.constant_return_end(normal, exhausted.end)?;
+        if !self.is_implicit_none_return(normal..after)
+            || self.skip_transparent(after, exhausted.end) != exhausted.end
+        {
+            return None;
+        }
+
+        // CPython can move the return after the loop beside the break's cleanup.
+        // Its line still follows the exhausted path's return, even in that layout.
+        body.clone().find_map(|marker| {
+            let instruction = self.instrs.get(marker)?;
+            if instruction.op_code != Op::POP_TOP || instruction.starts_line? >= normal_line {
+                return None;
+            }
+            let limit = if marker < latch { latch } else { body.end };
+            let mut start = self.skip_transparent(marker + 1, limit);
+            if self.version >= (3, 15) && self.op(start) == Some(Op::POP_TOP) {
+                start = self.skip_transparent(start + 1, limit);
+            }
+            let value = self.instrs.get(start)?;
+            if start + 1 >= limit
+                || value.starts_line? <= normal_line
+                || !matches!(value.op_code, Op::LOAD_FAST | Op::LOAD_FAST_CHECK)
+                || self.op(start + 1) != Some(Op::RETURN_VALUE)
+                || self.skip_transparent(start + 2, limit) != limit
+            {
+                return None;
+            }
+            Some((marker, start..start + 2))
+        })
     }
 
     fn is_iterator_latch_tail(&self, latch: usize, end: usize, is_async: bool) -> bool {

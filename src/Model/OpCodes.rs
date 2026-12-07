@@ -150,6 +150,8 @@ impl OpCodes {
         FORMAT_VALUE = 155,
         BUILD_CONST_KEY_MAP = 156,
         BUILD_STRING = 157,
+        BUILD_INTERPOLATION = 1050,
+        BUILD_TEMPLATE = 1051,
         LIST_EXTEND = 162,
         SET_UPDATE = 163,
         DICT_MERGE = 164,

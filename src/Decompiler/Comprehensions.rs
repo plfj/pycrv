@@ -165,7 +165,9 @@ impl StructuralDecompiler<'_> {
             return Err(fail("comprehension nesting exceeds 64 levels"));
         }
         self.depth += 1;
+        let was_in_comprehension = std::mem::replace(&mut self.in_comprehension, true);
         let result = self.read_comprehension_parts(header, end, outer_iter);
+        self.in_comprehension = was_in_comprehension;
         self.depth -= 1;
         result
     }

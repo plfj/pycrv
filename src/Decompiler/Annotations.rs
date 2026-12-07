@@ -1,11 +1,14 @@
 //! Reconstruction of eager and deferred annotations.
 
-use super::structural_decompiler::{StructuralDecompiler, name, operand_text};
-use crate::ast::ast_nodes::{ExprNode as Expr, StmtNode as Stmt};
+use super::structural_decompiler::{DecodeResult, StructuralDecompiler, fail, name, operand_text};
+use crate::ast::ast_nodes::{ExprNode as Expr, ExpressionSource, StmtNode as Stmt};
+use crate::core::py_bridge::PyBridge;
+use crate::model::fail_fast_exception::FailFastException;
 use crate::model::op_codes::OpCodes as Op;
 use crate::model::python_code_object::PythonValue as Value;
 
 const ANNOTATION_SET: &str = "__conditional_annotations__";
+const FUTURE_ANNOTATIONS: i32 = 0x0100_0000;
 
 pub(super) struct Annotation {
     target: String,
@@ -13,25 +16,58 @@ pub(super) struct Annotation {
 }
 
 impl StructuralDecompiler<'_> {
+    pub(super) fn annotation_value(&self, value: Expr) -> DecodeResult<Expr> {
+        self.source_annotation(value)?
+            .ok_or_else(|| fail("expected a stringified annotation expression"))
+    }
+
+    fn source_annotation(&self, value: Expr) -> DecodeResult<Option<Expr>> {
+        if self.code.flags & FUTURE_ANNOTATIONS == 0 {
+            return Ok(Some(value));
+        }
+        let Expr::ConstantExpr {
+            value: Some(Value::String(text)),
+        } = value
+        else {
+            return Ok(None);
+        };
+        let matches = PyBridge::validate_expression(&self.code.python_version, &text, None)
+            .map_err(|error| {
+                FailFastException::new(
+                    "invalid stringified annotation expression",
+                    Some(Box::new(error)),
+                )
+            })?;
+        Ok(matches.then_some(Expr::AnnotationSourceExpr {
+            source: ExpressionSource(text),
+        }))
+    }
+
     pub(super) fn eager_annotation(
         &self,
         target: &Expr,
         value: &Expr,
         statements: &mut Vec<Stmt>,
-    ) -> Option<Stmt> {
-        let annotation = subscript_key(target, |expr| is_name(expr, "__annotations__"))?;
+    ) -> DecodeResult<Option<Stmt>> {
+        let Some(annotation) = subscript_key(target, |expr| is_name(expr, "__annotations__"))
+        else {
+            return Ok(None);
+        };
         if !self
             .instrs
             .iter()
             .any(|ins| ins.op_code == Op::SETUP_ANNOTATIONS)
         {
-            return None;
+            return Ok(None);
         }
+        let Some(value) = self.source_annotation(value.clone())? else {
+            return Ok(None);
+        };
         let annotation = Annotation {
             target: annotation.to_owned(),
-            value: Box::new(value.clone()),
+            value: Box::new(value),
         };
-        Some(annotation_after(statements, annotation))
+        Ok(Some(annotation_after(statements, annotation)))
     }
 
     pub(super) fn defer_annotations(
@@ -92,10 +128,15 @@ impl StructuralDecompiler<'_> {
         end: usize,
         statements: &mut Vec<Stmt>,
     ) -> Option<usize> {
-        if self.deferred_annotations.is_empty() {
-            return None;
-        }
-        if index + 1 < end
+        let future_marker = self.version >= (3, 14)
+            && self.code.flags & FUTURE_ANNOTATIONS != 0
+            && self
+                .code
+                .cell_vars
+                .iter()
+                .any(|name| name == ANNOTATION_SET);
+        if (!self.deferred_annotations.is_empty() || future_marker)
+            && index + 1 < end
             && self.op(index) == Some(Op::BUILD_SET)
             && self.arg(index) == Some(0)
             && self.op(index + 1) == Some(Op::STORE_NAME)

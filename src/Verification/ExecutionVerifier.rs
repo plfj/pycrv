@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use crate::core::process_output;
+use crate::core::py_bridge::PyBridge;
 use crate::core::python_locator::PythonLocator;
 use crate::core::temporary_directory::TemporaryDirectory;
 
@@ -31,7 +32,8 @@ impl ExecutionVerifier {
         decompiled_source: &str,
         report: &mut String,
     ) -> io::Result<bool> {
-        if !fs::metadata(original_path)?.is_file() {
+        let original = std::path::absolute(original_path)?;
+        if !fs::metadata(&original)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "original is not a regular file",
@@ -40,7 +42,7 @@ impl ExecutionVerifier {
         let directory = TemporaryDirectory::new("exec")?;
         let candidate = directory.path().join("candidate.py");
         fs::write(&candidate, decompiled_source)?;
-        Self::verify_paths(original_path, &candidate, report)
+        Self::verify_paths(&original, &candidate, report)
     }
 
     fn verify_paths(
@@ -48,7 +50,19 @@ impl ExecutionVerifier {
         temp_decompiled_py: &Path,
         report: &mut String,
     ) -> io::Result<bool> {
-        let (interpreter, version_arg) = PythonLocator::find(original_path, None)?;
+        let python = PythonLocator::request(original_path, None);
+        let is_bytecode = PythonLocator::is_bytecode_path(original_path);
+        if is_bytecode && python.1.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "execution verification requires a standard .pyc header; use compare for headerless bytecode",
+            ));
+        }
+        let (interpreter, version_arg) = PythonLocator::find_interpreter(&python)?;
+        if is_bytecode {
+            PyBridge::check_bytecode(original_path, &python)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        }
         let orig_res = Self::run_python(original_path, &interpreter, &version_arg)?;
         let decomp_res = Self::run_python(temp_decompiled_py, &interpreter, &version_arg)?;
         if orig_res.status != decomp_res.status {
@@ -128,4 +142,20 @@ fn normalize_stdout(stdout: &[u8]) -> impl Iterator<Item = u8> + '_ {
         b'\r' if bytes.peek() == Some(&b'\n') => bytes.next(),
         byte => Some(byte),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecutionVerifier, TemporaryDirectory, fs, io};
+
+    #[test]
+    fn rejects_headerless_bytecode_as_an_execution_match() {
+        let directory = TemporaryDirectory::new("exec-test").expect("create temporary directory");
+        let path = directory.path().join(".pyc");
+        fs::write(&path, b"headerless bytecode").expect("write bytecode fixture");
+        let error =
+            ExecutionVerifier::verify_execution(&path, "raise SystemExit(1)\n", &mut String::new())
+                .expect_err("execution check requires a standard .pyc header");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
 }

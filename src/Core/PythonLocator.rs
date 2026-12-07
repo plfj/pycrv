@@ -42,10 +42,16 @@ impl PythonLocator {
         (Self::resolve_version(version.or(version_hint)), magic)
     }
 
-    fn read_magic(path: &Path) -> Option<u16> {
-        if !path
-            .extension()
+    pub(crate) fn is_bytecode_path(path: &Path) -> bool {
+        path.extension()
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case("pyc"))
+            || path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".pyc"))
+    }
+
+    fn read_magic(path: &Path) -> Option<u16> {
+        if !Self::is_bytecode_path(path)
             || !fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
             return None;

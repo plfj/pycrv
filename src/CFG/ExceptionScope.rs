@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::basic_block::{BasicBlock, BlockId};
+use super::basic_block::BlockId;
 use super::control_flow_graph::ControlFlowGraph;
 use super::dominator_tree::DominatorTree;
 use crate::model::exception_table_entry::ExceptionTableEntry;
@@ -232,12 +232,26 @@ impl ExceptionScope {
                 .ok_or_else(bad_scope)?;
             let block = cfg.block(target)?;
             charge_scope_work(remaining, block.instructions.len())?;
-            if Self::is_finally_entry(entry, block) {
+            let mut handler = block.instructions.iter().filter(|ins| !is_padding(ins));
+            if handler.next().map(|ins| ins.op_code) != Some(OpCodes::PUSH_EXC_INFO) {
+                // Exception tables also protect compiler-generated cleanup code.
+                continue;
+            }
+            if handler
+                .next()
+                .is_some_and(|ins| ins.op_code == OpCodes::WITH_EXCEPT_START)
+            {
+                continue;
+            }
+            if Self::is_finally_entry(cfg, entry, target, remaining)? {
                 finally_entries.push((entry, target));
             } else {
                 except_entries.push(target);
                 table_by_target.entry(target).or_insert(entry);
             }
+        }
+        if except_entries.is_empty() && finally_entries.is_empty() {
+            return Ok(None);
         }
         let (mut all_handler_entries, raw_handlers) =
             Self::handler_chains(cfg, &except_entries, remaining)?;
@@ -368,48 +382,114 @@ impl ExceptionScope {
                 if check_match.is_none() {
                     break;
                 }
-                let jump = block.instructions.iter().find(|ins| {
-                    matches!(
+                let jump = block.instructions.iter().find(|ins| match kind {
+                    ExceptionHandlerKind::ExceptStar => ins.op_code == OpCodes::POP_JUMP_IF_NONE,
+                    _ => matches!(
                         ins.op_code,
                         OpCodes::POP_JUMP_IF_FALSE | OpCodes::POP_JUMP_IF_TRUE
-                    )
+                    ),
                 });
-                if let Some(&next) = jump
+                let Some(&next) = jump
                     .and_then(|ins| ins.target_offset)
                     .and_then(|target| cfg.offset_to_block.get(&target))
-                {
-                    let next_block = cfg.block(next)?;
-                    charge_scope_work(remaining, next_block.instructions.len())?;
-                    if next_block.instructions.iter().any(is_reraise) {
-                        break;
-                    }
-                    cur = next;
+                else {
+                    break;
+                };
+                let next = if kind == ExceptionHandlerKind::ExceptStar {
+                    Self::star_next_clause(cfg, next, &mut all_handler_entries, remaining)?
                 } else {
+                    next
+                };
+                let next_block = cfg.block(next)?;
+                charge_scope_work(remaining, next_block.instructions.len())?;
+                if next_block.instructions.iter().any(is_reraise)
+                    || (kind == ExceptionHandlerKind::ExceptStar
+                        && !next_block
+                            .instructions
+                            .iter()
+                            .any(|ins| ins.op_code == OpCodes::CHECK_EG_MATCH))
+                {
                     break;
                 }
+                cur = next;
             }
         }
         Ok((all_handler_entries, raw_handlers))
     }
 
-    fn is_finally_entry(entry: ExceptionTableEntry, target_block: &BasicBlock) -> bool {
-        if entry.last_i {
-            return true;
+    fn star_next_clause(
+        cfg: &ControlFlowGraph<'_>,
+        mut next: BlockId,
+        visited: &mut BTreeSet<BlockId>,
+        remaining: &mut usize,
+    ) -> Result<BlockId, FailFastException> {
+        loop {
+            let block = cfg.block(next)?;
+            charge_scope_work(remaining, 1 + block.instructions.len())?;
+            // The nonmatching path drops the missing result before the next
+            // clause, whose type check can begin in a separate block.
+            let [successor] = block.successors.as_slice() else {
+                return Ok(next);
+            };
+            if *successor <= next
+                || !block.instructions.iter().all(|ins| {
+                    is_padding(ins)
+                        || matches!(ins.op_code, OpCodes::POP_TOP | OpCodes::JUMP_FORWARD)
+                })
+            {
+                return Ok(next);
+            }
+            visited.insert(next);
+            next = *successor;
         }
-        let instrs = &target_block.instructions;
-        if instrs.is_empty() {
-            return false;
+    }
+
+    fn is_finally_entry(
+        cfg: &ControlFlowGraph<'_>,
+        entry: ExceptionTableEntry,
+        target: BlockId,
+        remaining: &mut usize,
+    ) -> Result<bool, FailFastException> {
+        let instructions = &cfg.block(target)?.instructions;
+        let mut body = instructions.iter().filter(|ins| !is_padding(ins)).skip(1);
+        let Some(first) = body.next() else {
+            return Ok(false);
+        };
+        if first.op_code == OpCodes::POP_TOP {
+            // A bare except discards the exception on its own header line. A
+            // finalizer that immediately returns does so on the normal copy's line.
+            let normal = cfg.offset_to_block.get(&entry.end).copied();
+            return Ok(first.starts_line.is_some()
+                && normal
+                    .and_then(|block| cfg.blocks.get(block.0))
+                    .is_some_and(|block| {
+                        first.starts_line
+                            == block.instructions.first().and_then(|ins| ins.starts_line)
+                    }));
         }
-        let has_check_match = instrs.iter().any(|ins| {
-            matches!(
-                ins.op_code,
-                OpCodes::CHECK_EXC_MATCH | OpCodes::CHECK_EG_MATCH
-            )
-        });
-        if has_check_match {
-            return false;
+        // The check or reraise can be in a successor block when the handler
+        // starts with a conditional expression or a nested protected suite.
+        let cleanup = cfg
+            .code
+            .exception_table
+            .iter()
+            .find(|row| row.encloses(entry.target));
+        charge_scope_work(remaining, cfg.code.exception_table.len())?;
+        let limit = cleanup.map_or(entry.target, |row| row.target);
+        for block in cfg.blocks.iter().skip(target.0) {
+            if block.start_offset >= limit && block.start_offset > entry.target {
+                break;
+            }
+            charge_scope_work(remaining, block.instructions.len())?;
+            for ins in &block.instructions {
+                match ins.op_code {
+                    OpCodes::CHECK_EXC_MATCH | OpCodes::CHECK_EG_MATCH => return Ok(false),
+                    OpCodes::RERAISE if ins.op_arg == Some(0) => return Ok(true),
+                    _ => {}
+                }
+            }
         }
-        instrs.iter().any(is_reraise)
+        Ok(true)
     }
 
     fn find_convergence_block(
@@ -530,6 +610,13 @@ fn scope_instructions<'a>(
 
 fn is_reraise(ins: &PythonInstruction) -> bool {
     ins.op_code == OpCodes::RERAISE && ins.op_arg.unwrap_or_default() == 0
+}
+
+fn is_padding(ins: &PythonInstruction) -> bool {
+    matches!(
+        ins.op_code,
+        OpCodes::NOP | OpCodes::NOT_TAKEN | OpCodes::EXTENDED_ARG | OpCodes::CACHE
+    )
 }
 
 fn charge_scope_work(remaining: &mut usize, steps: usize) -> Result<(), FailFastException> {

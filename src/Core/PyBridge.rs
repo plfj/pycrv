@@ -258,7 +258,7 @@ def compile_source(source, filename):
         optimize = int(bool(option))
     return compile(source, filename, 'exec', optimize=max(0, min(2, optimize)))
 
-def load_path(path):
+def load_path(path, filename=None):
     with open(path, 'rb') as stream:
         data = read_input(stream)
     if path.lower().endswith('.pyc'):
@@ -266,7 +266,7 @@ def load_path(path):
         if co is None:
             raise ValueError('no marshal code object found')
         return co
-    return compile_source(data, path)
+    return compile_source(data, path if filename is None else filename)
 
 def serialize_response(co):
     response = json.dumps(serialize_co(co, SerializationBudget()), separators=(',', ':'))
@@ -284,27 +284,88 @@ else:
 print(serialize_response(co))
 ";
 
-const SERVER_LOOP: &str = r"
+const SERVER_LOOP: &str = r#"
+def request_path(request, key):
+    if key + '_bytes' in request:
+        return os.fsdecode(bytes.fromhex(request[key + '_bytes']))
+    return request.get(key)
+
+def check_annotation(source):
+    import ast
+    # Compile the annotation itself to check its grammar and CPython's spelling.
+    snippet = 'from __future__ import annotations\n_recovered: (' + source + '\n)'
+    try:
+        tree = ast.parse(snippet, mode='exec')
+        if len(tree.body) != 2 or not isinstance(tree.body[1], ast.AnnAssign):
+            return False
+        code = compile(tree, '<annotation>', 'exec', dont_inherit=True)
+    except (SyntaxError, ValueError):
+        return False
+    return source in code.co_consts
+
+def check_interpolation(source, recovered):
+    import ast
+    try:
+        template = ast.parse('t"""{' + source + '}"""', mode='eval').body
+        value = ast.parse('(' + recovered + '\n)', mode='eval').body
+    except (SyntaxError, ValueError):
+        return False
+    if not isinstance(template, ast.TemplateStr) or len(template.values) != 1:
+        return False
+    field = template.values[0]
+    if not (isinstance(field, ast.Interpolation) and field.str == source
+            and field.conversion == -1 and field.format_spec is None):
+        return False
+    if ast.dump(field.value) == ast.dump(value):
+        return True
+    # The value from bytecode can have lost syntax to constant folding.
+    try:
+        original = compile(ast.Expression(field.value), '<interpolation>', 'eval', dont_inherit=True)
+        candidate = compile(ast.Expression(value), '<interpolation>', 'eval', dont_inherit=True)
+    except SyntaxError:
+        return False
+    # Some versions keep pre-folded constants in the pool. Compare the operands
+    # that are actually used (including immediate operands such as LOAD_SMALL_INT).
+    def instructions(code):
+        return [(ins.opname, marshal.dumps(ins.argval) if ins.opcode in dis.hasconst else ins.arg)
+                for ins in dis.get_instructions(code)]
+    return original.co_names == candidate.co_names and instructions(original) == instructions(candidate)
+
 for line in sys.stdin.buffer:
     line = line.strip()
     if not line:
         continue
     try:
         request = json.loads(line)
+        if 'annotation' in request:
+            sys.stdout.write(json.dumps(check_annotation(request['annotation'])) + '\n')
+            sys.stdout.flush()
+            continue
+        if 'interpolation' in request:
+            sys.stdout.write(json.dumps(check_interpolation(request['interpolation'], request['value'])) + '\n')
+            sys.stdout.flush()
+            continue
+        if 'check_bytecode' in request:
+            with open(request_path(request, 'path'), 'rb') as stream:
+                data = read_input(stream)
+            if data[:4] != importlib.util.MAGIC_NUMBER or find_code(data) is None:
+                raise ValueError('could not load executable .pyc bytecode')
+            sys.stdout.write('true\n')
+            sys.stdout.flush()
+            continue
         if 'source' in request:
             source = request['source'].encode('utf-8')
             if len(source) > MAX_INPUT_BYTES:
                 raise ValueError('Python source exceeds 8 MiB')
             co = compile_source(source, '<decompiled>')
         else:
-            target_path = os.fsdecode(bytes.fromhex(request['path_bytes'])) if 'path_bytes' in request else request['path']
-            co = load_path(target_path)
+            co = load_path(request_path(request, 'path'), request_path(request, 'filename'))
         sys.stdout.write(serialize_response(co) + '\n')
         sys.stdout.flush()
     except Exception as exc:
         sys.stdout.write(json.dumps({'__error__': f'{type(exc).__name__}: {exc}'}) + '\n')
         sys.stdout.flush()
-";
+"#;
 
 const LEGACY_BINARY_OPS: [(&str, (i32, &str)); 26] = [
     ("BINARY_ADD", (0, "+")),
@@ -403,12 +464,21 @@ impl PyBridge {
         path: &Path,
         version_hint: Option<&str>,
     ) -> Result<PythonCodeObject, PyBridgeError> {
-        let metadata = fs::metadata(path).map_err(protocol_error)?;
+        // A reused subprocess retains the working directory it started in.
+        let absolute_path = std::path::absolute(path).map_err(protocol_error)?;
+        let metadata = fs::metadata(&absolute_path).map_err(protocol_error)?;
         if !metadata.is_file() {
             return Err(protocol_error(format!("{} is not a regular file", path.display())).into());
         }
-        let request = path_request(path)?;
-        Self::load_via_server(&PythonLocator::request(path, version_hint), &request)
+        let mut fields = vec![path_field("path", &absolute_path)?];
+        if absolute_path.as_os_str() != path.as_os_str() && !PythonLocator::is_bytecode_path(path) {
+            fields.push(path_field("filename", path)?);
+        }
+        let request = format!("{{{}}}", fields.join(","));
+        Self::load_via_server(
+            &PythonLocator::request(&absolute_path, version_hint),
+            &request,
+        )
     }
 
     /// Compiles Python source and loads the resulting code object.
@@ -450,29 +520,70 @@ impl PyBridge {
         Self::load_via_server(python, &request)
     }
 
+    pub(crate) fn validate_expression(
+        version: &str,
+        source: &str,
+        interpolation_value: Option<&str>,
+    ) -> Result<bool, PyBridgeError> {
+        check_source_size(source)?;
+        let request = if let Some(value) = interpolation_value {
+            check_source_size(value)?;
+            format!(
+                "{{\"interpolation\":{},\"value\":{}}}",
+                json_string(source),
+                json_string(value)
+            )
+        } else {
+            format!("{{\"annotation\":{}}}", json_string(source))
+        };
+        let python = (PythonLocator::resolve_version(Some(version)), None);
+        Self::request_via_server(&python, &request, bool_response)
+    }
+
+    pub(crate) fn check_bytecode(path: &Path, python: &PythonRequest) -> Result<(), PyBridgeError> {
+        let path = std::path::absolute(path).map_err(protocol_error)?;
+        let request = format!("{{\"check_bytecode\":true,{}}}", path_field("path", &path)?);
+        if !Self::request_via_server(python, &request, bool_response)? {
+            return Err(protocol_error("could not load executable .pyc bytecode").into());
+        }
+        Ok(())
+    }
+
     fn load_via_server(
         python: &PythonRequest,
         request: &str,
     ) -> Result<PythonCodeObject, PyBridgeError> {
+        Self::request_via_server(python, request, |root| {
+            let code = Self::parse_code_object(root, 0)?;
+            if (python.0).2.as_deref().is_some_and(|version| {
+                PythonLocator::major_minor(&code.python_version) != Some(version)
+            }) {
+                return Err(protocol_error(format!(
+                    "unexpected Python version {}",
+                    code.python_version
+                ))
+                .into());
+            }
+            Ok(code)
+        })
+    }
+
+    fn request_via_server<T>(
+        python: &PythonRequest,
+        request: &str,
+        parse: impl FnOnce(&JsonValue) -> Result<T, PyBridgeError>,
+    ) -> Result<T, PyBridgeError> {
         BRIDGE_SERVERS.with_borrow_mut(|cache| {
             let server = Self::get_bridge_server(cache, python)?;
             let result = (|| {
                 let response = server.request(request)?;
                 let root = JsonParser::parse(&response)?;
-                if let Some(error) = root.object()?.get("__error__") {
-                    return Err(BridgeProcessException(error.string()?.to_owned()).into());
+                if let JsonValue::Object(fields) = &root {
+                    if let Some(error) = fields.get("__error__") {
+                        return Err(BridgeProcessException(error.string()?.to_owned()).into());
+                    }
                 }
-                let code = Self::parse_code_object(&root, 0)?;
-                if (python.0).2.as_deref().is_some_and(|version| {
-                    PythonLocator::major_minor(&code.python_version) != Some(version)
-                }) {
-                    return Err(protocol_error(format!(
-                        "unexpected Python version {}",
-                        code.python_version
-                    ))
-                    .into());
-                }
-                Ok(code)
+                parse(&root)
             })();
             if matches!(result, Err(PyBridgeError::Process(_))) {
                 drop(cache.remove(python));
@@ -1079,23 +1190,31 @@ fn check_source_size(source: &str) -> Result<(), BridgeProcessException> {
     Ok(())
 }
 
-fn path_request(path: &Path) -> Result<String, BridgeProcessException> {
+fn bool_response(root: &JsonValue) -> Result<bool, PyBridgeError> {
+    if let JsonValue::Bool(valid) = root {
+        Ok(*valid)
+    } else {
+        Err(protocol_error("unexpected validation response").into())
+    }
+}
+
+fn path_field(key: &str, path: &Path) -> Result<String, BridgeProcessException> {
     if path.as_os_str().as_encoded_bytes().len() > MAX_INPUT_BYTES {
         return Err(protocol_error(
             "Python path exceeds the bridge request limit",
         ));
     }
     if let Some(text) = path.to_str() {
-        return Ok(format!("{{\"path\":{}}}", json_string(text)));
+        return Ok(format!("\"{key}\":{}", json_string(text)));
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let mut request = String::from("{\"path_bytes\":\"");
+        let mut request = format!("\"{key}_bytes\":\"");
         for byte in path.as_os_str().as_bytes() {
             let _ = write!(request, "{byte:02x}");
         }
-        request.push_str("\"}");
+        request.push('"');
         Ok(request)
     }
     #[cfg(not(unix))]

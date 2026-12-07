@@ -73,7 +73,7 @@ impl StructuralDecompiler<'_> {
             }
             Op::CALL_FUNCTION_EX => self.build_unpacked_call(arg, stack)?,
             Op::MAKE_FUNCTION => self.make_function(arg, stack)?,
-            Op::SET_FUNCTION_ATTRIBUTE => set_function_attribute(arg, stack)?,
+            Op::SET_FUNCTION_ATTRIBUTE => set_function_attribute(arg, stack, self)?,
             Op::CALL_INTRINSIC_1 => return self.execute_unary_intrinsic(arg, stack),
             Op::CALL_INTRINSIC_2 => return self.execute_binary_intrinsic(arg, stack),
             _ => return Err(fail("unexpected call opcode")),
@@ -235,7 +235,7 @@ impl StructuralDecompiler<'_> {
         {
             code_value = stack.pop()?;
         }
-        let attributes = FunctionAttributes::pop(flags, stack)?;
+        let attributes = FunctionAttributes::pop(flags, stack, self)?;
         let Expr::ConstantExpr {
             value: Some(Value::Code(code)),
         } = code_value
@@ -247,7 +247,10 @@ impl StructuralDecompiler<'_> {
         }
         let mut child = StructuralDecompiler::new(&code);
         child.depth = self.depth;
-        child.private_scope = child.private_scope.or(self.private_scope);
+        if child.private_scope.is_none() {
+            child.private_scope = self.private_scope;
+            child.private_attributes = self.private_attributes;
+        }
         let mut body = child.decompile()?;
         let (parameters, return_type) = attributes.parameter_list(&code)?;
         if code.name == "<lambda>" {
@@ -423,12 +426,18 @@ impl StructuralDecompiler<'_> {
 }
 
 impl FunctionAttributes {
-    fn pop(flags: i32, stack: &mut SymbolicStack) -> DecodeResult<Self> {
+    fn pop(
+        flags: i32,
+        stack: &mut SymbolicStack,
+        scope: &StructuralDecompiler<'_>,
+    ) -> DecodeResult<Self> {
         if flags & 8 != 0 && stack.count() > 0 {
             stack.pop()?;
         }
         let annotations = if flags & 4 != 0 && stack.count() > 0 {
-            annotation_pairs(stack.pop()?)?.into_iter().collect()
+            decoded_annotations(stack.pop()?, scope)?
+                .into_iter()
+                .collect()
         } else {
             BTreeMap::new()
         };
@@ -765,7 +774,18 @@ fn annotation_pairs(value: Expr) -> DecodeResult<NamedValues> {
     Ok(pairs)
 }
 
-fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<Expr> {
+fn decoded_annotations(value: Expr, scope: &StructuralDecompiler<'_>) -> DecodeResult<NamedValues> {
+    annotation_pairs(value)?
+        .into_iter()
+        .map(|(name, value)| Ok((name, scope.annotation_value(value)?)))
+        .collect()
+}
+
+fn set_function_attribute(
+    kind: i32,
+    stack: &mut SymbolicStack,
+    scope: &StructuralDecompiler<'_>,
+) -> DecodeResult<Expr> {
     let mut function = stack.pop()?;
     let value = stack.pop()?;
     match &mut function {
@@ -776,7 +796,7 @@ fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<
         } => match kind {
             1 => apply_positional_defaults(parameters, value)?,
             2 => apply_keyword_defaults(parameters, value),
-            4 => apply_annotations(parameters, return_type, value)?,
+            4 => apply_annotations(parameters, return_type, value, scope)?,
             16 => {
                 if let Expr::FunctionExpr { body, .. } = value {
                     if let Some(value @ Expr::DictExpr { .. }) =
@@ -789,7 +809,7 @@ fn set_function_attribute(kind: i32, stack: &mut SymbolicStack) -> DecodeResult<
                             _ => None,
                         })
                     {
-                        apply_annotations(parameters, return_type, value.clone())?;
+                        apply_annotations(parameters, return_type, value.clone(), scope)?;
                     }
                 }
             }
@@ -847,8 +867,9 @@ fn apply_annotations(
     parameters: &mut [Parameter],
     return_type: &mut Option<Box<Expr>>,
     value: Expr,
+    scope: &StructuralDecompiler<'_>,
 ) -> DecodeResult<()> {
-    for (name, value) in annotation_pairs(value)? {
+    for (name, value) in decoded_annotations(value, scope)? {
         if name == "return" {
             *return_type = Some(Box::new(value));
         } else if let Some(Parameter::Named { annotation, .. }) = parameters.iter_mut().find(|parameter| {

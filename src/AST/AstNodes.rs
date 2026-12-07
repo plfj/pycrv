@@ -89,6 +89,10 @@ pub struct TypeParameter {
     pub bound: Option<Box<ExprNode>>,
 }
 
+/// An expression spelling parsed by the originating version of `CPython`.
+#[derive(Clone, Debug)]
+pub struct ExpressionSource(pub(crate) String);
+
 /// A Python expression.
 #[derive(Clone, Debug)]
 pub enum ExprNode {
@@ -103,6 +107,11 @@ pub enum ExprNode {
     NameExpr {
         /// Referenced identifier.
         name: String,
+    },
+    /// The source spelling stored by a stringified annotation.
+    AnnotationSourceExpr {
+        /// Parsed annotation expression.
+        source: ExpressionSource,
     },
     /// Reference to the built-in assertion exception.
     AssertionErrorExpr,
@@ -281,6 +290,20 @@ pub enum ExprNode {
     JoinedStrExpr {
         /// String parts in evaluation order.
         parts: Vec<Self>,
+    },
+    /// Template string with literal text and interpolations.
+    TemplateStrExpr {
+        /// Text and interpolation parts in order.
+        parts: Vec<Self>,
+    },
+    /// A replacement field in a template string.
+    InterpolationExpr {
+        /// Parsed expression spelling, also stored by the runtime interpolation.
+        source: ExpressionSource,
+        /// Explicit conversion, if supplied.
+        conversion: Option<String>,
+        /// Explicit format specifier, if supplied.
+        format_spec: Option<Box<Self>>,
     },
     /// Positional unpacking.
     StarredExpr {
