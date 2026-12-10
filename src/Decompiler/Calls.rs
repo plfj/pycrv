@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::annotations::is_format_guard;
 use super::instruction_execution::{call, constant_elements, is_null_marker, unary};
 use super::structural_decompiler::{
     DecodeResult, MAX_DEPTH, PLACEHOLDER, StructuralDecompiler, constant, expression_name, fail,
@@ -21,6 +22,8 @@ type KeywordSequence = Vec<(Option<String>, Expr)>;
 // CPython 3.10+ packs arguments when a call would place more than this
 // many items on the stack. An explicit keyword needs two slots.
 const CALL_STACK_USE_GUIDELINE: usize = 30;
+const GENERIC_PARAMETERS_PREFIX: &str = "<generic parameters of ";
+const SET_TYPEPARAM_DEFAULT: i32 = 5;
 
 #[derive(Default)]
 struct FunctionAttributes {
@@ -72,7 +75,7 @@ impl StructuralDecompiler<'_> {
                 self.build_call(index, arg, names, stack)?
             }
             Op::CALL_FUNCTION_EX => self.build_unpacked_call(arg, stack)?,
-            Op::MAKE_FUNCTION => self.make_function(arg, stack)?,
+            Op::MAKE_FUNCTION => self.make_function(index, arg, stack)?,
             Op::SET_FUNCTION_ATTRIBUTE => set_function_attribute(arg, stack, self)?,
             Op::CALL_INTRINSIC_1 => return self.execute_unary_intrinsic(arg, stack),
             Op::CALL_INTRINSIC_2 => return self.execute_binary_intrinsic(arg, stack),
@@ -102,14 +105,28 @@ impl StructuralDecompiler<'_> {
             .into_iter()
             .zip(arguments.split_off(positional))
             .collect();
-        let mut function = pop_callable(stack)?;
-        if argc == 0
-            && !self.next_consumes_iterable(index)
-            && matches!(stack.peek(0), Ok(Expr::ConstantExpr { value: Some(Value::Code(code)) }) if is_comprehension(code))
+        if self.version >= (3, 13)
+            && keywords.is_empty()
+            && stack.peek(1).is_ok_and(is_generic_wrapper)
+            && stack.peek(0).is_ok_and(|value| !is_null_marker(value))
         {
-            let iterator = function;
-            function = stack.pop()?;
-            arguments.insert(0, iterator);
+            // Generic functions with ordinary defaults use the implicit
+            // argument slot for the first defaults object on 3.13+.
+            arguments.insert(0, stack.pop()?);
+        }
+        let function = if argc == 0
+            && self.version >= (3, 11)
+            && matches!(stack.peek(1), Ok(Expr::ConstantExpr { value: Some(Value::Code(code)) }) if is_comprehension(code))
+            && stack.peek(0).is_ok_and(|slot| !is_null_marker(slot))
+        {
+            // The comprehension's outer iterator occupies the implicit call slot.
+            arguments.push(stack.pop()?);
+            stack.pop()?
+        } else {
+            pop_callable(stack)?
+        };
+        if is_generic_wrapper(&function) && keywords.is_empty() {
+            return finish_generic_call(&function, arguments);
         }
         if let Expr::ConstantExpr {
             value: Some(Value::Code(code)),
@@ -137,18 +154,11 @@ impl StructuralDecompiler<'_> {
             };
             return build_class(arguments, keywords, type_params, self.version);
         }
-        if argc == 0 {
-            match &function {
-                Expr::FunctionExpr { name, body, .. }
-                    if name.starts_with("<generic parameters of ") =>
-                {
-                    return Ok(first_return(body).cloned().unwrap_or(function));
-                }
-                Expr::FunctionExpr { .. } | Expr::ClassExpr { .. } if stack.count() > 0 => {
-                    return Ok(decorate(function, stack.pop()?));
-                }
-                _ => {}
-            }
+        if argc == 0
+            && matches!(function, Expr::FunctionExpr { .. } | Expr::ClassExpr { .. })
+            && stack.count() > 0
+        {
+            return Ok(decorate(function, stack.pop()?));
         }
         if let [argument] = arguments.as_slice() {
             if matches!(argument, Expr::ClassExpr { .. })
@@ -160,12 +170,6 @@ impl StructuralDecompiler<'_> {
             }
         }
         Ok(call(function, arguments, keywords))
-    }
-
-    fn next_consumes_iterable(&self, index: usize) -> bool {
-        let next = self.skip_ops(index + 1, self.instrs.len(), &[Op::NOP, Op::NOT_TAKEN]);
-        matches!(self.op(next), Some(Op::GET_ITER | Op::GET_AITER))
-            || (self.op(next) == Some(Op::CALL) && self.arg(next).unwrap_or_default() == 0)
     }
 
     fn build_unpacked_call(&self, arg: i32, stack: &mut SymbolicStack) -> DecodeResult<Expr> {
@@ -201,6 +205,15 @@ impl StructuralDecompiler<'_> {
                 elements
             }
             Expr::ConstantExpr {
+                value: Some(Value::Tuple(items)),
+            } if can_omit_positional_splat
+                && load_index.is_some_and(|index| {
+                    self.compiler_artifacts.is_packed_positional_tuple(index)
+                }) =>
+            {
+                items.into_iter().map(constant).collect()
+            }
+            Expr::ConstantExpr {
                 value: Some(Value::Tuple(ref items)),
             } if items.is_empty()
                 && can_omit_positional_splat
@@ -224,7 +237,12 @@ impl StructuralDecompiler<'_> {
         })
     }
 
-    fn make_function(&self, flags: i32, stack: &mut SymbolicStack) -> DecodeResult<Expr> {
+    fn make_function(
+        &self,
+        index: usize,
+        flags: i32,
+        stack: &mut SymbolicStack,
+    ) -> DecodeResult<Expr> {
         let mut code_value = stack.pop()?;
         if matches!(
             &code_value,
@@ -245,12 +263,8 @@ impl StructuralDecompiler<'_> {
         if is_comprehension(&code) {
             return Ok(constant(Some(Value::Code(code))));
         }
-        let mut child = StructuralDecompiler::new(&code);
-        child.depth = self.depth;
-        if child.private_scope.is_none() {
-            child.private_scope = self.private_scope;
-            child.private_attributes = self.private_attributes;
-        }
+        let mut child = self.child(&code);
+        child.in_type_param_default = self.makes_type_param_default(index);
         let mut body = child.decompile()?;
         let (parameters, return_type) = attributes.parameter_list(&code)?;
         if code.name == "<lambda>" {
@@ -260,9 +274,14 @@ impl StructuralDecompiler<'_> {
             });
         }
         let is_generator = code.flags & (0x20 | 0x200) != 0;
-        if matches!(body.last(), Some(Stmt::ReturnStmt { value, from_return_const }) if value.as_deref().is_none_or(is_none) && (*from_return_const || is_generator))
+        if !child.is_class_body()
+            && !child.in_type_param_default
+            && matches!(body.last(), Some(Stmt::ReturnStmt { value, from_return_const }) if value.as_deref().is_none_or(is_none) && (*from_return_const || is_generator))
         {
             body.pop();
+        }
+        if is_generator && body.is_empty() {
+            child.restore_empty_generator(&mut body)?;
         }
         let has_docstring = if child.version >= (3, 14) {
             code.flags & 0x0400_0000 != 0
@@ -290,6 +309,22 @@ impl StructuralDecompiler<'_> {
             is_async: code.flags & (0x80 | 0x200) != 0,
             return_type,
         })
+    }
+
+    fn makes_type_param_default(&self, index: usize) -> bool {
+        if self.version < (3, 13) || !self.code.name.starts_with(GENERIC_PARAMETERS_PREFIX) {
+            return false;
+        }
+        let end = self.instrs.len();
+        let mut next = self.skip_transparent(index + 1, end);
+        // The deferred evaluator can carry a closure and a format default.
+        for _ in 0..2 {
+            if self.op(next) != Some(Op::SET_FUNCTION_ATTRIBUTE) {
+                break;
+            }
+            next = self.skip_transparent(next + 1, end);
+        }
+        self.op(next) == Some(Op::CALL_INTRINSIC_2) && self.arg(next) == Some(SET_TYPEPARAM_DEFAULT)
     }
 
     fn execute_unary_intrinsic(&mut self, arg: i32, stack: &mut SymbolicStack) -> DecodeResult<()> {
@@ -355,6 +390,9 @@ impl StructuralDecompiler<'_> {
         arg: i32,
         stack: &mut SymbolicStack,
     ) -> DecodeResult<()> {
+        if arg == SET_TYPEPARAM_DEFAULT && self.version >= (3, 13) {
+            return self.set_type_param_default(stack);
+        }
         if stack.count() < 2 || !matches!(arg, 2..=4) {
             return Ok(());
         }
@@ -389,6 +427,47 @@ impl StructuralDecompiler<'_> {
         Ok(())
     }
 
+    fn set_type_param_default(&mut self, stack: &mut SymbolicStack) -> DecodeResult<()> {
+        let evaluator = stack.pop()?;
+        let value = stack.pop()?;
+        let name = expression_name(&value).ok_or_else(|| fail("invalid type parameter name"))?;
+        let Expr::FunctionExpr {
+            name: evaluator_name,
+            mut body,
+            ..
+        } = evaluator
+        else {
+            return Err(fail("invalid type parameter default evaluator"));
+        };
+        if evaluator_name != name {
+            return Err(fail("type parameter default evaluator has the wrong name"));
+        }
+        if self.version >= (3, 14) {
+            if !body
+                .first()
+                .is_some_and(|stmt| is_format_guard(stmt, ".format"))
+            {
+                return Err(fail("unrecognized type parameter default format guard"));
+            }
+            body.remove(0);
+        }
+        if body.is_empty() {
+            return Err(fail("missing type parameter default value"));
+        }
+        let parameter = self
+            .type_params
+            .iter_mut()
+            .find(|param| param.name == name && param.default.is_none())
+            .ok_or_else(|| fail("missing type parameter for default value"))?;
+        let default = statements_to_expression(body, 0)?;
+        if parameter.stars != ParameterStars::One && matches!(default, Expr::StarredExpr { .. }) {
+            return Err(fail("invalid variadic type parameter default"));
+        }
+        self.type_param_budget.expression(&default)?;
+        parameter.default = Some(Box::new(default));
+        stack.push_checked(value)
+    }
+
     fn remember_type_param(
         &mut self,
         name: &str,
@@ -396,11 +475,13 @@ impl StructuralDecompiler<'_> {
         bound: Option<&Expr>,
     ) -> DecodeResult<()> {
         if !self.type_params.iter().any(|param| param.name == name) {
-            self.type_param_budget.type_parameter(name, bound, 0)?;
+            self.type_param_budget
+                .type_parameter(name, bound, None, 0)?;
             self.type_params.push(TypeParameter {
                 name: name.to_owned(),
                 stars,
                 bound: bound.cloned().map(Box::new),
+                default: None,
             });
         }
         Ok(())
@@ -414,11 +495,17 @@ impl StructuralDecompiler<'_> {
         let mut resolved = Vec::new();
         for name in elements.iter().filter_map(expression_name) {
             let parameter = self.type_params.iter().find(|param| param.name == name);
-            budget.type_parameter(name, parameter.and_then(|param| param.bound.as_deref()), 0)?;
+            budget.type_parameter(
+                name,
+                parameter.and_then(|param| param.bound.as_deref()),
+                parameter.and_then(|param| param.default.as_deref()),
+                0,
+            )?;
             resolved.push(parameter.cloned().unwrap_or_else(|| TypeParameter {
                 name: name.to_owned(),
                 stars: ParameterStars::None,
                 bound: None,
+                default: None,
             }));
         }
         Ok(resolved)
@@ -558,6 +645,41 @@ fn pop_callable(stack: &mut SymbolicStack) -> DecodeResult<Expr> {
     Ok(function)
 }
 
+fn is_generic_wrapper(value: &Expr) -> bool {
+    matches!(value, Expr::FunctionExpr { name, .. } if name.starts_with(GENERIC_PARAMETERS_PREFIX))
+}
+
+fn finish_generic_call(function: &Expr, defaults: Vec<Expr>) -> DecodeResult<Expr> {
+    let Expr::FunctionExpr {
+        parameters, body, ..
+    } = function
+    else {
+        return Err(fail("invalid generic parameter scope"));
+    };
+    if parameters.len() != defaults.len() {
+        return Err(fail("invalid generic parameter scope arguments"));
+    }
+    let mut result = first_return(body)
+        .cloned()
+        .ok_or_else(|| fail("missing generic parameter scope result"))?;
+    if !defaults.is_empty() {
+        let Expr::FunctionExpr { parameters, .. } = &mut result else {
+            return Err(fail("generic defaults apply only to functions"));
+        };
+        for value in defaults {
+            match value {
+                Expr::DictExpr { .. } => apply_keyword_defaults(parameters, value),
+                Expr::TupleExpr { .. }
+                | Expr::ConstantExpr {
+                    value: Some(Value::Tuple(_)),
+                } => apply_positional_defaults(parameters, value)?,
+                _ => return Err(fail("invalid defaults for a generic function")),
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn unpack_keywords(entries: Vec<(Option<Expr>, Expr)>) -> DecodeResult<KeywordSequence> {
     // The symbolic stack already charged for these values and their keys.
     entries
@@ -631,7 +753,7 @@ fn build_class(
         Expr::FunctionExpr { body, .. } => body,
         _ => Vec::new(),
     };
-    strip_class_scaffolding(&mut body, version);
+    strip_class_scaffolding(&mut body, version)?;
     Ok(Expr::ClassExpr {
         name,
         bases,
@@ -642,10 +764,19 @@ fn build_class(
     })
 }
 
-fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) {
+fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) -> DecodeResult<()> {
+    // Deferred annotations without an initializer can be inserted before the
+    // compiler's class metadata assignments during recovery.
     let start = body
         .iter()
-        .take_while(|stmt| matches!(stmt, Stmt::GlobalStmt { .. } | Stmt::NonlocalStmt { .. }))
+        .take_while(|stmt| {
+            matches!(
+                stmt,
+                Stmt::GlobalStmt { .. }
+                    | Stmt::NonlocalStmt { .. }
+                    | Stmt::AnnotatedAssignStmt { value: None, .. }
+            )
+        })
         .count();
     let mut metadata: &[&str] = &["__module__", "__qualname__"];
     if version >= (3, 13) {
@@ -678,15 +809,37 @@ fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) {
         }
         body.drain(start..end);
     }
+    strip_class_epilogue(body, version, has_class_dict, 0)
+}
 
-    let returns_class_cell = matches!(
-        body.last(),
-        Some(Stmt::ReturnStmt { value: Some(value), .. })
-            if expression_name(value) == Some("__class__")
-    );
-    if matches!(body.last(), Some(Stmt::ReturnStmt { .. })) {
-        body.pop();
+fn strip_class_epilogue(
+    body: &mut Vec<Stmt>,
+    version: (u32, u32),
+    has_class_dict: bool,
+    depth: usize,
+) -> DecodeResult<()> {
+    if depth >= MAX_DEPTH {
+        return Err(fail("class epilogue nesting exceeds 64 levels"));
     }
+    // A class cannot return in source. The compiler can duplicate the class
+    // epilogue at the ends of the last conditional's arms.
+    if let Some(Stmt::IfStmt {
+        then_body,
+        else_body,
+        ..
+    }) = body.last_mut()
+    {
+        strip_class_epilogue(then_body, version, has_class_dict, depth + 1)?;
+        return strip_class_epilogue(else_body, version, has_class_dict, depth + 1);
+    }
+    let Some(Stmt::ReturnStmt { value, .. }) = body.last() else {
+        return Ok(());
+    };
+    let returns_class_cell = value.as_deref().and_then(expression_name) == Some("__class__");
+    if !returns_class_cell && !value.as_deref().is_none_or(is_none) {
+        return Err(fail("invalid class epilogue return value"));
+    }
+    body.pop();
     for (generated, target, value) in [
         (returns_class_cell, "__classcell__", "__class__"),
         (has_class_dict, "__classdictcell__", "__classdict__"),
@@ -709,6 +862,7 @@ fn strip_class_scaffolding(body: &mut Vec<Stmt>, version: (u32, u32)) {
     {
         body.pop();
     }
+    Ok(())
 }
 
 fn is_locals_call(value: &Expr) -> bool {
@@ -794,6 +948,8 @@ fn set_function_attribute(
             return_type,
             ..
         } => match kind {
+            1 if scope.code.name.starts_with(GENERIC_PARAMETERS_PREFIX)
+                && matches!(&value, Expr::NameExpr { name } if name == ".defaults") => {}
             1 => apply_positional_defaults(parameters, value)?,
             2 => apply_keyword_defaults(parameters, value),
             4 => apply_annotations(parameters, return_type, value, scope)?,

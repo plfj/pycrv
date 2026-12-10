@@ -9,7 +9,7 @@ pycrv is a Rust command-line tool and library that decompiles Python `.pyc` file
 
 Use it on Windows, Linux, or macOS to recover source, inspect Python bytecode control flow, and check whether the recovered source recompiles to matching bytecode. The identity check covers nested code objects, so it can detect differences inside functions and comprehensions even when the module's instructions match.
 
-[Decompile a `.pyc` file](#quick-start) · [Supported CPython versions](#supported-versions) · [CLI commands](#cli-reference) · [Bytecode verification](#verification-guide) · [Rust library](#using-the-rust-library) · [FAQ](#faq)
+[Decompile a `.pyc` file](#quick-start) · [Supported CPython versions](#supported-versions) · [CLI commands](#cli-reference) · [Bytecode verification](#verification-guide) · [Rust library](#using-the-rust-library) · [Benchmarks](#cli-benchmarks) · [FAQ](#faq)
 
 ## Original author and attribution
 
@@ -97,13 +97,13 @@ See [Interpreter resolution](#interpreter-resolution) for candidate order. A CPy
 
 | Area | Examples of recovered constructs |
 |---|---|
-| Expressions | Operators, short-circuit conditions, calls, attributes, slicing, f-strings, and container literals |
+| Expressions | Operators, short-circuit conditions, conditional expressions, calls with positional and keyword spreads, attributes, slicing, f-strings, and container literals |
 | Assignment and imports | Chained and augmented assignments, starred unpacking, and `import` / `from` |
 | Structured flow | `if` / `elif` / `else`, `for` and `while` with optional `else`, `break`, `continue`, and `return` |
-| Functions and classes | Functions, lambdas, classes, decorators, parameter defaults, closures, `global`, and `nonlocal` |
-| Iteration | Comprehensions and generator expressions, `yield`, `yield from`, coroutines, and `async for` |
-| Exceptions and resources | `try` / `except` / `else` / `finally`, `with`, and `async with` |
-| Version-specific syntax | `match` / `case` with guards (3.10+), `except*` (3.11+), type parameters and aliases (3.12+) |
+| Functions and classes | Functions, lambdas, classes, decorators, parameter defaults, annotations, closures, `global`, and `nonlocal` |
+| Iteration | Comprehensions and generator expressions with filters (including chained comparisons), `yield`, `yield from`, coroutines, and `async for` |
+| Exceptions and resources | Nested `try` / `except` / `else` / `finally`, `with`, and `async with`, including returns through cleanup |
+| Version-specific syntax | `match` / `case` with guards (3.10+), `except*` (3.11+), type parameters and aliases (3.12+), and type parameter defaults (3.13+) |
 
 Coverage depends on the compiler's exact instruction layout. Use `compare` to test a recovered file and [Troubleshooting](#troubleshooting) to investigate a shape the decompiler cannot reconstruct.
 
@@ -139,7 +139,7 @@ Coverage depends on the compiler's exact instruction layout. Use `compare` to te
 2. `PyBridge` uses the interpreter's `marshal` and `dis` modules to load and disassemble a `.pyc`. For source input it passes the file's bytes to `compile`, which interprets any Python source encoding declaration. For headerless `.pyc` input it tries common payload offsets and searches a bounded prefix of the file.
 3. The Python bridge serializes the instructions, constants, metadata, exception entries, and nested code objects to JSON. Rust decodes this into `PythonCodeObject` and normalizes the opcodes for its version.
 
-For example, legacy `BINARY_ADD` becomes `BINARY_OP` for `+`, and fused `STORE_FAST_LOAD_FAST` becomes a store followed by a load. Both halves retain the original byte offset. The decompiler resolves a branch to the first normalized instruction at that offset to preserve execution order.
+For example, legacy `BINARY_ADD` becomes `BINARY_OP` for `+`, and fused `STORE_FAST_LOAD_FAST` becomes a store followed by a load. The parts retain the original byte offset. Legacy `JUMP_IF_TRUE_OR_POP` and `JUMP_IF_FALSE_OR_POP` split into a copy, a conditional jump that retains the target, and an operand-free pop. The decompiler resolves a branch to the first normalized instruction at its target offset to preserve execution order.
 
 ### Reconstructing and emitting source
 
@@ -603,7 +603,7 @@ The step passes on an identity match (`0`) and fails on a difference (`1`) or an
 | `.pyc` with recognized magic | Unix tries `pythonX.Y` before `py -X.Y`; Windows tries the launcher before the versioned executable. Matching `python` and `python3` commands are also accepted. |
 | CPython 3.12 `.pyc` | Try `python` first if it reports 3.12 and the correct magic, followed by `python3.12`, `py -3.12`, and `python3`. |
 
-Loading, recompilation, and execution verification use the same interpreter search. Each candidate probe times out after 10 seconds. For recompilation, pycrv uses the minor version reported by the interpreter that loaded the original code object and checks the original file's magic if present. If the CLI finds an unexpected interpreter for source files, adjust `PATH` or activate the intended environment before starting it. In the Rust API, `PyBridge::load` accepts a version hint; recognized `.pyc` magic takes precedence.
+Loading, recompilation, and execution verification use the same interpreter search. Each candidate probe times out after 10 seconds. If no candidate matches and a probe timed out, `PythonLocator::find` returns a timeout error. For recompilation, pycrv uses the minor version reported by the interpreter that loaded the original code object and checks the original file's magic if present. If the CLI finds an unexpected interpreter for source files, adjust `PATH` or activate the intended environment before starting it. In the Rust API, `PyBridge::load` accepts a version hint; recognized `.pyc` magic takes precedence.
 
 ### Optional Unix `py` launcher
 
@@ -619,14 +619,27 @@ The first request for an interpreter starts a Python bridge process. `batch` and
 
 The bridge serializes the code object and its nested instructions into JSON, and Rust decodes the response before reconstruction. Large constant tables and deeply nested code objects increase the amount of data transferred and held in memory. `compare` loads or compiles both code objects; `verify` additionally waits for both program executions.
 
-### Measuring a workload
+### CLI benchmarks
 
-Build once in release mode and invoke the binary directly to exclude Cargo's build and startup overhead. Measure `batch` for directory throughput or `decompile -o` for end-to-end file recovery:
+The single-file workloads use the 1.4 KiB `.pyc` compiled from [`tests/native/early_exits.py`](tests/native/early_exits.py). The sequential batch uses 169 `.pyc` files (about 500 KiB total) compiled from the CPython 3.14 source entries in [`tests/cases.txt`](tests/cases.txt). All inputs were compiled at optimization level `0`. `decompile -o` writes a source file, `compare` recompiles it and checks bytecode identity, and `batch` recovers and emits source in memory, reusing the Python bridge.
+
+The local reference run used Rust 1.100.1 and CPython 3.14.4. Wall-clock timings are from five fresh invocations of the release binary per command after one warm-up. They include CLI and interpreter startup; the Rust build and preparation of the input `.pyc` files are outside the timed runs.
+
+| Command | Median wall time | Min–max | Result |
+|---|---:|---:|---|
+| `decompile -o` | 0.656 s | 0.627–0.699 s | Recovered source written |
+| `compare` | 0.698 s | 0.682–0.700 s | Bytecode identity passed |
+| `batch` | 10.185 s | 10.105–10.273 s | 169/169 files decompiled; 16.6 files/s |
+
+The [GitHub CI benchmark job](https://github.com/plfj/pycrv/actions/workflows/ci.yml) runs the same workloads and publishes timings in the run summary. The job fails if recovery or comparison fails; timings are reported without a fixed performance threshold.
+
+### Reproducing the benchmark
+
+In a Unix shell at the repository root with `python3.14` on `PATH`, build the release binary and run the [benchmark script](benchmarks/cli.py). It compiles the fixtures in a temporary directory and prints a timing table after checking each command's result:
 
 ```sh
 cargo build --release --locked --all-features
-time ./target/release/pycrv batch fixtures
-time ./target/release/pycrv decompile input.pyc -o recovered.py
+python3.14 -I -S -B benchmarks/cli.py target/release/pycrv
 ```
 
 ## Troubleshooting
@@ -850,7 +863,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 
 In PowerShell, set `$env:RUSTDOCFLAGS = "-D warnings"` before running `cargo doc --locked --all-features --no-deps`.
 
-The [CI workflow](.github/workflows/ci.yml) runs format, lint, documentation, and dependency checks on Ubuntu. The test matrix runs Rust tests and verifies a compiled fixture with CPython 3.13, 3.14, and 3.15 on Ubuntu (x64 and ARM64), Windows (x64 and ARM64), and macOS (Apple silicon and Intel). When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
+The [CI workflow](.github/workflows/ci.yml) runs format, lint, documentation, and dependency checks on Ubuntu. Each test job compiles the CLI fixtures with its assigned CPython and runs `decompile --verify`. The matrix covers CPython 3.13, 3.14, and 3.15 on Ubuntu (x64 and ARM64), Windows (x64 and ARM64), and macOS (Apple silicon and Intel). A failed matrix job does not cancel the others. When changing a version-specific recognizer, also compile and compare a small fixture with the affected CPython version.
+
+Run `cargo test --locked --all-features --test decompile_verify` to check the [CLI fixtures and 3,264 generated round-trip cases](tests/README.md).
 
 ## License
 

@@ -1,0 +1,178 @@
+# Source fixture paths and compatible CPython versions for the CLI benchmark.
+
+# behavior/
+behavior/cases/b01_basics.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b02_control.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b03_functions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b04_classes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b05_exceptions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b06_comprehensions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b07_generators.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b08_with.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b09_strings.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b10_boolops.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b11_slices.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b12_decorators.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b13_scoping.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b14_unpacking.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b15_tryfinally_flow.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b16_loopflow.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b17_ops.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b18_genproto.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b19_scope2.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b20_unpack_adv.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b21_strbytes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b22_ctrl2.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b23_boolchain.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b24_genexc.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b25_elifraise.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b26_tailtry.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b27_boolgroup.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b28_elifnest.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b29_finallyret.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b30_compshapes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b31_tryshapes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_assignment_chains.py 3.13 3.14 3.15
+behavior/cases/b_assignment_identity.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_await_context_controls.py 3.12 3.13 3.14 3.15
+behavior/cases/b_await_exception_regions.py 3.14 3.15
+behavior/cases/b_awaited_synchronous_iteration.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_boolean_call_arguments.py 3.13 3.14 3.15
+behavior/cases/b_bounded_generator_expressions.py 3.13 3.14 3.15
+behavior/cases/b_bounded_try_returns.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_carried_value_returns.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_chained_comprehension_filters.py 3.12 3.13 3.14 3.15
+behavior/cases/b_class_annotation_registration.py 3.14 3.15
+behavior/cases/b_comprehension_boolean_values.py 3.12 3.13 3.14 3.15
+behavior/cases/b_comprehension_chained_ternaries.py 3.12 3.13 3.14 3.15
+behavior/cases/b_comprehension_default_arguments.py 3.12 3.13 3.14 3.15
+behavior/cases/b_comprehension_dictionary_displays.py 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_conditional_loop_prefix.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_constructed_rejection_guards.py 3.14 3.15
+behavior/cases/b_context_exit_accounting.py 3.14 3.15
+behavior/cases/b_context_manager_returns.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_extended_loop_prefix.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_filtered_generator_boolean_values.py 3.12 3.13 3.14 3.15
+behavior/cases/b_for_loop_disjunctions.py 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_generator_expanded_calls.py 3.13 3.14 3.15
+behavior/cases/b_generator_statement_reconstruction.py 3.12 3.13 3.14 3.15
+behavior/cases/b_generator_walrus_cells.py 3.12 3.13 3.14 3.15
+behavior/cases/b_guarded_else_merge.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_handler_iterator_breaks.py 3.12 3.13 3.14 3.15
+behavior/cases/b_keyword_conditional_calls.py 3.13 3.14 3.15
+behavior/cases/b_loop_context_returns.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_loop_handler_ownership.py 3.12 3.13 3.14 3.15
+behavior/cases/b_loop_lookup_guards.py 3.12 3.13 3.14 3.15
+behavior/cases/b_mixed_shortcircuit_guards.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_nested_conditional_elements.py 3.12 3.13 3.14 3.15
+behavior/cases/b_nested_context_returns.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_nested_generator_comprehensions.py 3.12 3.13 3.14 3.15
+behavior/cases/b_none_rejection_guards.py 3.14 3.15
+behavior/cases/b_none_return_sibling_branches.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_normal_async_exits.py 3.14 3.15
+behavior/cases/b_ordered_keyword_expansions.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_private_handler_clauses.py 3.12 3.13 3.14 3.15
+behavior/cases/b_repeated_unpack_bindings.py 3.13 3.14 3.15
+behavior/cases/b_sequential_generator_handlers.py 3.12 3.13 3.14 3.15
+behavior/cases/b_shared_validation_raises.py 3.14 3.15
+behavior/cases/b_slice_constants_and_calls.py 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/b_sunk_context_exits.py 3.14 3.15
+behavior/cases/b_unpacked_comprehension_cleanup.py 3.12 3.13 3.14 3.15
+behavior/cases/v30_starunpack.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v310_match.py 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v310_match2.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v311_exceptstar.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v311_match3.py 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v312_fstring_adv.py 3.12 3.13 3.14 3.15
+behavior/cases/v312_typeparams.py 3.12 3.13 3.14 3.15
+behavior/cases/v313_tpdefaults.py 3.13 3.14 3.15
+behavior/cases/v314_condann.py 3.14 3.15
+behavior/cases/v33_yieldfrom.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v35_async.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v35_dictunpack.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v36_fstrings.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v37_asyncgen.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v38_kwonly.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v38_posonly.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v38_walrus.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+behavior/cases/v38_walrus2.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+
+# data/
+data/async_context_return_padding.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/await_context_controls.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/await_exception_regions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/bounded_formatting.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/bounded_generator_expressions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/bounded_try_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/carried_value_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/comprehension_chained_ternaries.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/constructed_rejection_guards.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/context_exit_accounting.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/filtered_generator_boolean_values.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/generator_multiline_filter_312.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/generator_statement_reconstruction.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/generator_walrus_cells.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/handler_iterator_breaks.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/loop_context_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/loop_handler_ownership.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/nested_context_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/none_rejection_guards.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/normal_async_exits.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/padded_none_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/private_handler_clauses.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/shared_validation_raises.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+data/sunk_context_exits.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+
+# fixtures/
+fixtures/assignment_chains.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/assignment_identity.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/asyncdef.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/awaited_synchronous_iteration.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/basics.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/bool_coercion.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/boolean_call_arguments.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/chained_comprehension_filters.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/class_annotation_registration.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/class_conditional_methods.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/classes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/comprehension_boolean_values.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/comprehension_default_arguments.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/comprehension_dictionary_displays.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/comprehensions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/conditional_loop_prefix.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/context_manager_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/exceptions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/extended_loop_prefix.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/for_loop_disjunctions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/fstrings.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/functions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/generator_expanded_calls.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/generator_positional_call.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/guarded_else_merge.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/handler_return_padding.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/hello.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/keyword_call_arm_boundary.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/keyword_conditional_calls.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/loop_lookup_guards.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/mixed_shortcircuit_guards.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/nested_conditional_elements.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/nested_generator_comprehensions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/ordered_keyword_expansions.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/padded_value_returns.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/python315_shapes.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/repeated_unpack_bindings.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/sequential_generator_handlers.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/slice_constants_and_calls.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/sunk_value_return_control.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/unpacked_comprehension_cleanup.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+fixtures/withstmt.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+
+# Original pycrv fixtures
+native/async_flow.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+native/collection_displays.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+native/early_exits.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+native/exception_groups.py 3.11 3.12 3.13 3.14 3.15
+native/generic_aliases.py 3.12 3.13 3.14 3.15
+native/match_guards.py 3.10 3.11 3.12 3.13 3.14 3.15
+native/optimization.py 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15
+native/type_defaults.py 3.13 3.14 3.15

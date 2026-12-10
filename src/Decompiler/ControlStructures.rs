@@ -65,7 +65,7 @@ impl StructuralDecompiler<'_> {
                 test,
                 taken,
                 fallthrough,
-            }) = self.read_forward_decision(cursor, branch, *failures.end())
+            }) = self.read_forward_decision(cursor, branch, *failures.end(), None)
             else {
                 break;
             };
@@ -132,10 +132,13 @@ impl StructuralDecompiler<'_> {
         start: usize,
         branch: usize,
         end: usize,
+        loop_header: Option<usize>,
     ) -> Option<Decision> {
         let op = self.op(branch)?;
         if Op::is_conditional_jump(op) {
-            let taken = self.target(branch).filter(|&target| target > branch)?;
+            let taken = self
+                .target(branch)
+                .filter(|&target| target > branch || loop_header == Some(target))?;
             let test = self.evaluate_expression(start..branch).ok()??;
             return Some(Decision {
                 test: branch_test(test, op, true),
@@ -159,10 +162,7 @@ impl StructuralDecompiler<'_> {
         while let Some(ins) = self.instrs.get(index).filter(|_| index < limit) {
             if condition_operand(ins) {
                 index += 1;
-            } else if (self.is_copy_top(index) || ins.op_code == Op::LEGACY_DUP_TOP)
-                && index + 1 < limit
-                && self.op(index + 1).is_some_and(is_store)
-            {
+            } else if self.walrus_copy(index, limit) {
                 index += 2;
             } else {
                 break;
@@ -366,11 +366,13 @@ impl StructuralDecompiler<'_> {
                 return Ok(Some((value, join)));
             }
         }
-        let (test, operands, yes, no) = if self.version == (3, 11) && self.code.name == "<lambda>" {
-            // This compiler shares the final return between both expression arms.
-            let Some(condition) = self.read_condition(index, end, stack)? else {
-                return Ok(None);
-            };
+        let condition = if self.version == (3, 11) {
+            // Both expression arms can share a final return after a short-circuit test.
+            self.read_condition(index, end, stack)?
+        } else {
+            self.read_comparison_branch(index, end, stack)?
+        };
+        let (test, operands, yes, no) = if let Some(condition) = condition {
             let Some((yes, no)) =
                 self.ternary_ranges(condition.body_start, condition.other_start, end)
             else {
@@ -670,6 +672,49 @@ impl StructuralDecompiler<'_> {
         Some((op, yes, no))
     }
 
+    pub(super) fn try_legacy_folded_ternary(
+        &self,
+        index: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+    ) -> Recognition<Expr> {
+        if !matches!(self.version, (3, 8 | 9))
+            || self.op(index) != Some(Op::JUMP_FORWARD)
+            || self.target(index) != Some(index + 2)
+            || index + 2 > end
+            || stack.count() == 0
+        {
+            return Ok(None);
+        }
+        let Some(live) = index.checked_sub(1).and_then(|i| self.instrs.get(i)) else {
+            return Ok(None);
+        };
+        let dead = self.instruction(index + 1)?;
+        let guard = live
+            .op_arg
+            .and_then(|arg| usize::try_from(arg).ok())
+            .and_then(|slot| slot.checked_sub(1))
+            .and_then(|slot| self.code.constants.get(slot));
+        // The compiler removed the test but left the single-load dead arm
+        // and the True slot recorded immediately before the live operand.
+        if live.op_code != Op::LOAD_CONST
+            || dead.op_code != Op::LOAD_CONST
+            || dead.is_jump_target
+            || dead.starts_line.is_some()
+            || !matches!(guard, Some(Some(Value::Bool(true))))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            ternary(
+                constant(Some(Value::Bool(true))),
+                stack.pop()?,
+                constant(dead.arg_val.clone()),
+            ),
+            index + 2,
+        )))
+    }
+
     fn ternary_ranges(
         &self,
         yes: usize,
@@ -797,6 +842,30 @@ impl StructuralDecompiler<'_> {
             mut other_start,
             operands,
         } = condition;
+        if let Some(region) = self.loops.last()
+            && region.body_end == end
+            && self.split_while_exit(index, end.saturating_add(2).min(self.instrs.len()))
+                == Some(region.header)
+        {
+            let taken = self.require_target(self.instruction(index)?)?;
+            if taken >= end && region.exit == Some(taken) {
+                stack.pop_count(operands)?;
+                return Ok(Some((
+                    if_stmt(invert(test), vec![Stmt::BreakStmt], vec![]),
+                    end,
+                )));
+            }
+            if taken < end {
+                stack.pop_count(operands)?;
+                let then = self.decompile_range(taken..end, &mut stack.clone())?;
+                return Ok(Some((if_stmt(invert(test), then, vec![]), end)));
+            }
+        }
+        if self.iterator_return_guard(index, body_start, other_start, end) {
+            stack.pop_count(operands)?;
+            let then = self.decompile_range(other_start..end, &mut stack.clone())?;
+            return Ok(Some((if_stmt(invert(test), then, vec![]), end)));
+        }
         let added_body = if let Some(statement) = self.loop_jump(other_start) {
             if other_start <= index || other_start > end {
                 stack.pop_count(operands)?;
@@ -819,6 +888,20 @@ impl StructuralDecompiler<'_> {
                     {
                         let then = self.decompile_range(body_start..exit, &mut stack.clone())?;
                         return Ok(Some((if_stmt(test, then, vec![statement]), end)));
+                    }
+                    if self.legacy_loop_latch(end) == Some(other_start)
+                        && body_start < end
+                        && (body_start..end).all(|i| {
+                            self.target(i).is_none_or(|target| {
+                                (body_start..end).contains(&target)
+                                    || self.loop_jump(target).is_some()
+                            })
+                        })
+                    {
+                        // The optimizer threaded an empty arm to the loop
+                        // header. The fallthrough suite still belongs to the if.
+                        let then = self.decompile_range(body_start..end, &mut stack.clone())?;
+                        return Ok(Some((if_stmt(test, then, vec![]), end)));
                     }
                 }
                 return Ok(Some((
@@ -848,15 +931,71 @@ impl StructuralDecompiler<'_> {
             std::mem::swap(&mut body_start, &mut other_start);
             test = invert(test);
         }
-        let other_start = other_start.min(end);
+        let (then_suite, else_suite) =
+            self.conditional_arm_bounds(index, body_start, other_start.min(end), end)?;
+        stack.pop_count(operands)?;
+        let implicit_return =
+            else_suite.is_empty() && self.implicit_else_return(index, else_suite.start, end);
+        let (statement, next) =
+            self.read_conditional_arms(test, then_suite, else_suite, end, stack)?;
+        Ok(Some((statement, if implicit_return { end } else { next })))
+    }
+
+    fn implicit_else_return(&self, branch: usize, target: usize, end: usize) -> bool {
+        // 3.11 can emit implicit returns on both paths of a terminal if.
+        // The false path's return inherits the condition's source line.
+        if self.version != (3, 11)
+            || end != self.instrs.len()
+            || self.target(branch) != Some(target)
+            || !self.is_implicit_none_return(target..end)
+        {
+            return false;
+        }
+        let false_line = self.instrs.get(target).and_then(|ins| ins.starts_line);
+        self.instrs.get(..=branch).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .rev()
+                .take(MAX_DEPTH)
+                .find_map(|ins| ins.starts_line)
+                .is_some_and(|line| false_line == Some(line))
+        })
+    }
+
+    fn conditional_arm_bounds(
+        &self,
+        index: usize,
+        body_start: usize,
+        other_start: usize,
+        end: usize,
+    ) -> DecodeResult<(Range<usize>, Range<usize>)> {
         let mut then_end = other_start;
         let mut next = other_start;
         if let Some(jump) = self.branch_tail(body_start, other_start) {
             let target = self.require_target(self.instruction(jump)?)?;
-            if target > other_start && target <= end && self.loop_jump(target).is_none() {
+            if target > other_start
+                && self.loop_jump(target).is_none()
+                && (target <= end
+                    || (self.op(end) == Some(Op::JUMP_FORWARD) && self.target(end) == Some(target)))
+            {
                 then_end = jump;
-                next = target;
+                next = target.min(end);
             }
+        } else if let Some(join) = self.terminal_except_join(body_start..other_start, end) {
+            next = join;
+        } else if let Some(jump) = self.legacy_loop_latch(end).and_then(|header| {
+            let tail = self.last_branch_instruction(body_start..other_start)?;
+            let ins = self.instrs.get(tail)?;
+            (ins.op_code == Op::JUMP_BACKWARD
+                && self.target(tail) == Some(header)
+                && ins.starts_line.is_none()
+                && (body_start..tail).any(|i| self.target(i) == Some(end)))
+            .then_some(tail)
+        }) {
+            // A branch within the first suite jumps to the shared latch. Its
+            // fallthrough has a private copy of the latch before the else suite.
+            then_end = jump;
+            next = end;
         } else if let Some(else_end) =
             self.explicit_else_continue(index, body_start..other_start, end)
         {
@@ -880,8 +1019,11 @@ impl StructuralDecompiler<'_> {
         {
             // Each arm of an inlined finalizer can terminate by resuming the exception.
             next = end;
+        } else if self.has_legacy_terminal_else(body_start..other_start, other_start..end) {
+            next = end;
         } else if self.loops.is_empty()
             && (self.code.name == "<module>"
+                || self.is_class_body()
                 || self.code.name == "<lambda>" && self.version < (3, 10))
             && self
                 .last_branch_instruction(body_start..other_start)
@@ -892,10 +1034,41 @@ impl StructuralDecompiler<'_> {
             // alternate arm in the conditional instead of emitting a fallthrough.
             next = end;
         }
-        stack.pop_count(operands)?;
-        let then_body = self.decompile_range(body_start..then_end, &mut stack.clone())?;
+        Ok((body_start..then_end, other_start..next))
+    }
+
+    fn has_legacy_terminal_else(&self, first: Range<usize>, other: Range<usize>) -> bool {
+        if self.version >= (3, 10) || !self.loops.is_empty() || other.end != self.instrs.len() {
+            return false;
+        }
+        let Some(dummy) = other.end.checked_sub(2).filter(|&i| other.contains(&i)) else {
+            return false;
+        };
+        // A final if/else whose arms both return still gets an unreachable
+        // implicit return in 3.8–3.9. A standalone return ends the code instead.
+        self.instrs
+            .get(dummy)
+            .is_some_and(|ins| !ins.is_jump_target && ins.starts_line.is_none())
+            && self.is_implicit_none_return(dummy..other.end)
+            && self
+                .last_branch_instruction(first)
+                .is_some_and(|last| self.op(last) == Some(Op::RETURN_VALUE))
+            && self
+                .last_branch_instruction(other.start..dummy)
+                .is_some_and(|last| self.op(last) == Some(Op::RETURN_VALUE))
+    }
+
+    fn read_conditional_arms(
+        &mut self,
+        test: Expr,
+        first: Range<usize>,
+        mut second: Range<usize>,
+        end: usize,
+        stack: &SymbolicStack,
+    ) -> DecodeResult<(Stmt, usize)> {
+        let then_body = self.decompile_range(first.clone(), &mut stack.clone())?;
         let joins_return = self.version >= (3, 14)
-            && next == other_start
+            && second.is_empty()
             && stack.count() == 0
             && matches!(
                 then_body.as_slice(),
@@ -904,14 +1077,15 @@ impl StructuralDecompiler<'_> {
                     ..
                 }]
             )
-            && self.same_return_line(body_start..then_end, other_start..end);
+            && self.same_return_line(first, second.start..end);
         if joins_return {
-            next = end;
+            second.end = end;
         }
-        let else_body = if other_start < next {
-            self.decompile_range(other_start..next, &mut stack.clone())?
-        } else {
+        let next = second.end;
+        let else_body = if second.is_empty() {
             Vec::new()
+        } else {
+            self.decompile_range(second, &mut stack.clone())?
         };
         if joins_return {
             if let (
@@ -928,10 +1102,35 @@ impl StructuralDecompiler<'_> {
                     arm.as_deref().cloned().unwrap_or_else(|| constant(None))
                 };
                 let expr = ternary(test, value(if_true), value(if_false));
-                return Ok(Some((return_stmt(expr, false), next)));
+                return Ok((return_stmt(expr, false), next));
             }
         }
-        Ok(Some((if_stmt(test, then_body, else_body), next)))
+        Ok((if_stmt(test, then_body, else_body), next))
+    }
+
+    fn iterator_return_guard(&self, branch: usize, body: usize, other: usize, end: usize) -> bool {
+        if !matches!(self.version, (3, 12..=14)) || other >= end {
+            return false;
+        }
+        let latch = self.skip_transparent(body, other);
+        let Some(region) = self.loops.last() else {
+            return false;
+        };
+        // The false edge falls through to the implicit latch, before the
+        // out-of-line return. An explicit continue can extend the protected range.
+        region.iterator
+            && region.body_end == end
+            && latch < other
+            && self.op(latch) == Some(Op::JUMP_BACKWARD)
+            && self.target(latch) == Some(region.header)
+            && self.skip_transparent(latch + 1, other) == other
+            && self.source_line_at(latch) == self.source_line_at(branch)
+            && (other..end).all(|i| self.target(i).is_none())
+            && self
+                .last_branch_instruction(other..end)
+                .is_some_and(|last| {
+                    matches!(self.op(last), Some(Op::RETURN_VALUE | Op::RETURN_CONST))
+                })
     }
 
     fn same_return_line(&self, then: Range<usize>, otherwise: Range<usize>) -> bool {
@@ -1001,6 +1200,15 @@ impl StructuralDecompiler<'_> {
         Some(exit)
     }
 
+    fn legacy_loop_latch(&self, end: usize) -> Option<usize> {
+        let region = self.loops.last()?;
+        (matches!(self.version, (3, 8 | 9))
+            && region.body_end == end
+            && self.op(end) == Some(Op::JUMP_BACKWARD)
+            && self.target(end) == Some(region.header))
+        .then_some(region.header)
+    }
+
     fn read_condition(
         &mut self,
         index: usize,
@@ -1011,19 +1219,26 @@ impl StructuralDecompiler<'_> {
             return Ok(None);
         }
         if let Some(result) = self.read_comparison_branch(index, end, stack)? {
-            return Ok(Some(result));
+            return Ok(Some(self.extend_condition(index, end, result)));
         }
         let Some(op) = self.op(index).filter(|&op| Op::is_conditional_jump(op)) else {
             return Ok(None);
         };
         let target = self.require_target(self.instruction(index)?)?;
         let value = stack.peek(0)?.clone();
-        let mut condition = Condition {
+        let condition = Condition {
             test: branch_test(value.clone(), op, false),
             body_start: index + 1,
             other_start: target,
             operands: 1,
         };
+        if target < index
+            && self.legacy_loop_latch(end) == Some(target)
+            && let Some(guard) =
+                self.legacy_continue_guard(index, end, target, value.clone(), op)?
+        {
+            return Ok(Some(guard));
+        }
         if target <= index + 1 || target > end {
             return Ok(Some(condition));
         }
@@ -1034,48 +1249,100 @@ impl StructuralDecompiler<'_> {
                 return Ok(Some(result));
             }
         }
-        let mut cursor = self.skip_transparent(index + 1, end);
+        Ok(Some(self.extend_condition(index, end, condition)))
+    }
+
+    fn extend_condition(
+        &mut self,
+        index: usize,
+        end: usize,
+        mut condition: Condition,
+    ) -> Condition {
+        let body = self.skip_transparent(condition.body_start, end);
+        let other = self.skip_transparent(condition.other_start, end);
+        if body.min(other) <= index || body.max(other) > end {
+            return condition;
+        }
+        // For a chain on the left of an `or`, the comparison's cleanup path
+        // falls through into the next operand, before the success suite.
+        let (mut cursor, taken, test) = if body < other {
+            (body, other, invert(condition.test.clone()))
+        } else {
+            (other, body, condition.test.clone())
+        };
         let mut decisions = BTreeMap::from([(
             index,
             Decision {
-                test: branch_test(value, op, true),
-                taken: self.skip_transparent(target, end),
+                test,
+                taken,
                 fallthrough: cursor,
             },
         )]);
-        let mut frontier = BTreeSet::from([self.skip_transparent(target, end), cursor]);
+        let mut frontier = BTreeSet::from([taken, cursor]);
+        let legacy_latch = self.legacy_loop_latch(end);
         while decisions.len() < MAX_DEPTH && frontier.range((cursor + 1)..).next().is_some() {
             let bound = frontier.last().copied().unwrap_or(end).min(end);
             let mut jump = cursor;
+            let entry_offset = self.instrs.get(cursor).map(|ins| ins.offset);
             while jump < bound
                 && self.instrs.get(jump).is_some_and(|ins| {
-                    condition_operand(ins) && (!ins.is_jump_target || jump == cursor)
+                    // Both parts of a fused load carry the target's offset.
+                    condition_operand(ins)
+                        && (!ins.is_jump_target || Some(ins.offset) == entry_offset)
                 })
             {
                 jump += 1;
             }
-            if jump >= bound || !self.op(jump).is_some_and(Op::is_conditional_jump) {
+            if jump >= bound {
                 break;
             }
-            let Some(taken) = self
-                .target(jump)
-                .filter(|&target| target > jump && target <= end)
+            let threaded_header =
+                legacy_latch.filter(|_| self.source_line_at(index) == self.source_line_at(jump));
+            let Some(mut decision) = self.read_forward_decision(cursor, jump, end, threaded_header)
             else {
                 break;
             };
-            let Ok(Some(test)) = self.evaluate_expression(cursor..jump) else {
+            let threaded = threaded_header == Some(decision.taken);
+            if !((jump < decision.taken || threaded)
+                && decision.taken <= end
+                && jump < decision.fallthrough
+                && decision.fallthrough <= end)
+            {
                 break;
+            }
+            if !self.op(jump).is_some_and(Op::is_conditional_jump)
+                && decision.taken < decision.fallthrough
+            {
+                // A negated comparison chain can place the rejection suite
+                // before its success path. Preserve that branch order.
+                std::mem::swap(&mut decision.taken, &mut decision.fallthrough);
+                decision.test = invert(decision.test);
+            }
+            let taken = if threaded {
+                decision.taken
+            } else {
+                self.skip_transparent(decision.taken, end)
             };
-            let taken = self.skip_transparent(taken, end);
-            let fallthrough = self.skip_transparent(jump + 1, end);
+            let mut fallthrough = self.skip_transparent(decision.fallthrough, end);
+            if !self.op(jump).is_some_and(Op::is_conditional_jump)
+                && fallthrough < bound
+                && bound < taken
+                && self
+                    .same_terminal_branch(fallthrough, bound, end)
+                    .is_ok_and(|same| same)
+            {
+                // A later comparison chain can have a private copy of the
+                // successful return before the earlier chain's copy.
+                fallthrough = bound;
+            }
             let (fallthrough, next) = self
                 .conditional_arm_join(fallthrough, end, &decisions)
                 .unwrap_or((fallthrough, fallthrough));
-            let op = self.instruction(jump)?.op_code;
+            let fallthrough_test = invert(decision.test.clone());
             decisions.insert(
                 cursor,
                 Decision {
-                    test: branch_test(test.clone(), op, true),
+                    test: decision.test,
                     taken,
                     fallthrough,
                 },
@@ -1094,7 +1361,7 @@ impl StructuralDecompiler<'_> {
                     Some(combine_bool(
                         "and",
                         condition.test.clone(),
-                        branch_test(test, op, false),
+                        fallthrough_test,
                     ))
                 } else {
                     condition_expression(&decisions, index, fallthrough, other, 0)
@@ -1104,13 +1371,71 @@ impl StructuralDecompiler<'_> {
                         test,
                         body_start: fallthrough,
                         other_start: other,
-                        operands: 1,
+                        operands: condition.operands,
                     };
                 }
             }
             cursor = next;
         }
-        Ok(Some(condition))
+        condition
+    }
+
+    fn legacy_continue_guard(
+        &mut self,
+        index: usize,
+        end: usize,
+        header: usize,
+        value: Expr,
+        op: i32,
+    ) -> DecodeResult<Option<Condition>> {
+        let mut test = branch_test(value, op, true);
+        let test_line = self.source_line_at(index);
+        let mut cursor = index + 1;
+        for _ in 1..MAX_DEPTH {
+            let branch = self.condition_operand_end(cursor, end);
+            let Some(op) = self.op(branch).filter(|&op| Op::is_conditional_jump(op)) else {
+                break;
+            };
+            if branch >= end || self.source_line_at(branch) != test_line {
+                break;
+            }
+            let Some(destination) = self.target(branch) else {
+                break;
+            };
+            let fallthrough = self.skip_transparent(branch + 1, end);
+            let last = destination > fallthrough
+                && destination == self.skip_transparent(fallthrough + 1, end)
+                && self.op(fallthrough) == Some(Op::JUMP_BACKWARD)
+                && self.target(fallthrough) == Some(header)
+                && self.source_line_at(fallthrough) != test_line;
+            if !last && destination != header {
+                break;
+            }
+            let Some(operand) = self.evaluate_expression(cursor..branch)? else {
+                break;
+            };
+            test = combine_bool("or", test, branch_test(operand, op, !last));
+            if last {
+                return Ok(Some(Condition {
+                    test,
+                    body_start: fallthrough,
+                    other_start: destination,
+                    operands: 1,
+                }));
+            }
+            cursor = fallthrough;
+        }
+        if cursor > index + 1 && cursor < end {
+            // The tests share the loop header as a rejection target. No
+            // separate continue is needed for the fallthrough suite.
+            return Ok(Some(Condition {
+                test: invert(test),
+                body_start: cursor,
+                other_start: header,
+                operands: 1,
+            }));
+        }
+        Ok(None)
     }
 
     fn duplicated_lambda_condition(
@@ -1158,10 +1483,10 @@ impl StructuralDecompiler<'_> {
         if right.next().is_some() {
             return Ok(None);
         }
-        let Some(left) = self.read_forward_decision(index + 1, first, end) else {
+        let Some(left) = self.read_forward_decision(index + 1, first, end, None) else {
             return Ok(None);
         };
-        let Some(right) = self.read_forward_decision(other, second, end) else {
+        let Some(right) = self.read_forward_decision(other, second, end, None) else {
             return Ok(None);
         };
         Ok(Some(Condition {
@@ -1291,12 +1616,13 @@ impl StructuralDecompiler<'_> {
         Ok(Some((value, next)))
     }
 
-    fn read_comparison_branch(
+    /// Reads the test, final branch, and early rejection entry of a comparison chain.
+    pub(super) fn comparison_branch_parts(
         &mut self,
         index: usize,
         end: usize,
         stack: &SymbolicStack,
-    ) -> DecodeResult<Option<Condition>> {
+    ) -> DecodeResult<Option<(Expr, usize, usize)>> {
         let Some(link) = self
             .comparison_link(index, end)
             .filter(|link| !link.copies_result && stack.count() >= 2)
@@ -1309,10 +1635,29 @@ impl StructuralDecompiler<'_> {
         }
         let (test, next) = self.comparison_chain(link, first_failure.min(end), stack)?;
         let branch = self.skip_transparent(next, end);
-        let Some(op) = self.op(branch).filter(|&op| Op::is_conditional_jump(op)) else {
+        Ok(
+            (branch < end && self.op(branch).is_some_and(Op::is_conditional_jump)).then_some((
+                test,
+                branch,
+                first_failure,
+            )),
+        )
+    }
+
+    fn read_comparison_branch(
+        &mut self,
+        index: usize,
+        end: usize,
+        stack: &SymbolicStack,
+    ) -> DecodeResult<Option<Condition>> {
+        let Some((test, branch, first_failure)) =
+            self.comparison_branch_parts(index, end, stack)?
+        else {
             return Ok(None);
         };
-        let jump = self.require_target(self.instruction(branch)?)?;
+        let final_branch = self.instruction(branch)?;
+        let op = final_branch.op_code;
+        let jump = self.require_target(final_branch)?;
         let fallthrough = self.skip_ops(branch + 1, end, BRANCH_PADDING);
         let fallthrough =
             if self.op(fallthrough) == Some(Op::JUMP_FORWARD) && fallthrough < first_failure {
@@ -1337,19 +1682,81 @@ impl StructuralDecompiler<'_> {
             ],
         );
         let cleaned = self.resolve_forward_jump(cleanup);
-        if other_start != first_failure
-            && other_start != cleanup
-            && other_start != cleaned
-            && self.skip_transparent(other_start, end) != cleaned
-        {
-            return Ok(None);
+        let iterator_header = self.loops.last().filter(|region| region.iterator);
+        let repeats_iterator = |at| {
+            iterator_header.is_some_and(|region| {
+                at == region.header
+                    || (self.op(at).is_some_and(Op::is_relative_backward_jump)
+                        && self.target(at) == Some(region.header))
+            })
+        };
+        let both_repeat = repeats_iterator(cleaned) && repeats_iterator(other_start);
+        if both_repeat && other_start < first_failure {
+            // A comparison at the tail of a for suite can have two private
+            // rejection latches before an out-of-line success suite.
+            let body_start = self.resolve_forward_jump(body_start);
+            if cleaned < body_start
+                && iterator_header.is_some_and(|region| region.body_end == end)
+                && self.skip_transparent(cleaned + 1, body_start) == body_start
+                && self
+                    .last_branch_instruction(body_start..end)
+                    .is_some_and(|last| self.op(last).is_some_and(is_terminal))
+            {
+                return Ok(Some(Condition {
+                    test,
+                    body_start,
+                    other_start: end,
+                    operands: 2,
+                }));
+            }
         }
+        let other_start = if other_start == first_failure
+            || other_start == cleanup
+            || other_start == cleaned
+            || self.skip_transparent(other_start, end) == cleaned
+        {
+            cleaned
+        } else if both_repeat && body_start < other_start {
+            other_start
+        } else if self.version >= (3, 10) && self.same_terminal_branch(other_start, cleaned, end)? {
+            // The compiler copied a terminal rejection into the cleanup path.
+            if op == Op::POP_JUMP_IF_TRUE {
+                cleaned
+            } else {
+                other_start
+            }
+        } else {
+            return Ok(None);
+        };
         Ok(Some(Condition {
             test,
             body_start,
-            other_start: self.skip_ops(cleaned, end, BRANCH_PADDING),
+            other_start: self.skip_ops(other_start, end, BRANCH_PADDING),
             operands: 2,
         }))
+    }
+
+    fn same_terminal_branch(&self, first: usize, second: usize, end: usize) -> DecodeResult<bool> {
+        let start = first.min(second);
+        let other = first.max(second);
+        let tail = |range: Range<usize>| {
+            self.instrs
+                .get(range)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, ins)| !transparent(ins.op_code))
+        };
+        for ((left, a), (right, b)) in tail(start..other).zip(tail(other..end)).take(MAX_DEPTH) {
+            if !self.same_branch_tail(a, b)? {
+                break;
+            }
+            if is_terminal(a.op_code) {
+                let line = self.source_line_at(start + left);
+                return Ok(line.is_some() && line == self.source_line_at(other + right));
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn try_loop(
@@ -1363,18 +1770,24 @@ impl StructuralDecompiler<'_> {
                 return self.decompile_for(region, end, stack);
             }
         }
-        let result = match self.try_while(index, end, stack)? {
-            Some(result) => Some(result),
-            None => self.try_while_true(index, end, stack)?,
-        };
-        Ok(result.map(|(statement, next)| (vec![statement], next)))
+        if let Some(result) = self.try_while(index, end, stack)? {
+            return Ok(Some(result));
+        }
+        Ok(self
+            .try_while_true(index, end, stack)?
+            .map(|(statement, next)| (vec![statement], next)))
     }
 
     fn iterator_region(&self, index: usize, end: usize) -> Option<IteratorRegion> {
-        let (header, binding, exhausted, is_async) = match self.op(index)? {
-            Op::FOR_ITER => (index, index + 1, self.target(index)?, false),
+        let opcode = self.skip_ops(index, end, &[Op::EXTENDED_ARG]);
+        if opcode >= end {
+            return None;
+        }
+        let (header, binding, exhausted, is_async) = match self.op(opcode)? {
+            // Back edges land on the EXTENDED_ARG, before the FOR_ITER itself.
+            Op::FOR_ITER => (index, opcode + 1, self.target(opcode)?, false),
             Op::GET_AITER => {
-                let header = self.skip_transparent(index + 1, end);
+                let header = self.skip_transparent(opcode + 1, end);
                 let next = if self.op(header) == Some(Op::LEGACY_SETUP_FINALLY) {
                     header + 1
                 } else {
@@ -1483,6 +1896,7 @@ impl StructuralDecompiler<'_> {
             break_at: moved_return.as_ref().map(|(marker, _)| *marker),
             iterator: true,
             inlined_break: inlined.is_some(),
+            terminal_break: false,
         };
         let mut body = self.decompile_loop_body(start..body_end, active, stack)?;
         if matches!(body.last(), Some(Stmt::ContinueStmt)) {
@@ -1496,7 +1910,15 @@ impl StructuralDecompiler<'_> {
                     self.target(i) == Some(latch)
                         && self.op(i).is_some_and(Op::is_relative_backward_jump)
                 })
-                .unwrap_or(normal_exit)
+                .unwrap_or_else(|| {
+                    // The outer back edge itself is normally outside the
+                    // body range. Its preceding statements are the inner else.
+                    if self.target(end) == Some(latch) && self.op(end) == Some(Op::JUMP_BACKWARD) {
+                        end
+                    } else {
+                        normal_exit
+                    }
+                })
         } else {
             exit
         };
@@ -1669,14 +2091,29 @@ impl StructuralDecompiler<'_> {
         index: usize,
         end: usize,
         stack: &mut SymbolicStack,
-    ) -> Recognition<Stmt> {
+    ) -> Recognition<Vec<Stmt>> {
         if stack.count() == 0 || !self.op(index).is_some_and(Op::is_conditional_jump) {
             return Ok(None);
         }
-        let Some(condition) = self.read_condition(index, end, stack)? else {
+        let Some(mut condition) = self.read_condition(index, end, stack)? else {
             return Ok(None);
         };
-        let exhausted = condition.other_start;
+        if let Some(outer) = self.loops.last()
+            && self.split_while_exit(index, end) == Some(outer.header)
+        {
+            condition = Condition {
+                test: branch_test(
+                    stack.peek(0)?.clone(),
+                    self.instruction(index)?.op_code,
+                    true,
+                ),
+                body_start: self.require_target(self.instruction(index)?)?,
+                other_start: outer.header,
+                operands: 1,
+            };
+        }
+        let threaded = self.threaded_while(index, end, &condition);
+        let exhausted = threaded.map_or(condition.other_start, |(latch, _)| latch + 1);
         if exhausted <= index + 1 || exhausted > end {
             return Ok(None);
         }
@@ -1684,7 +2121,8 @@ impl StructuralDecompiler<'_> {
             return Ok(None);
         };
         if condition.body_start <= latch
-            && self.skip_transparent(condition.other_start, exhausted) == exhausted
+            && (threaded.is_some()
+                || self.skip_transparent(condition.other_start, exhausted) == exhausted)
         {
             body_start = condition.body_start;
         }
@@ -1708,31 +2146,117 @@ impl StructuralDecompiler<'_> {
         let (break_at, exit) = inlined.map_or((None, exit), |(marker, resume)| {
             (Some(marker), exit.max(resume))
         });
+        let sunk = (break_at.is_none() && exit == exhausted && threaded.is_none())
+            .then(|| self.sunk_while_break(body_start..latch, exhausted..end))
+            .flatten();
+        let loop_exit = sunk.as_ref().map_or(exit, |(marker, _)| *marker);
+        let break_at = break_at
+            .or_else(|| sunk.as_ref().map(|(marker, _)| *marker))
+            .or_else(|| self.while_break_marker(latch, header, exhausted));
         let region = LoopRegion {
             header,
             body: body_start,
             body_end: latch,
-            exit: Some(exit),
+            exit: Some(threaded.map_or(loop_exit, |(_, target)| target)),
             break_at,
             iterator: false,
             inlined_break: false,
+            terminal_break: false,
         };
         let mut body = self.decompile_loop_body(body_start..latch, region, stack)?;
         if matches!(body.last(), Some(Stmt::ContinueStmt)) {
             body.pop();
         }
-        let else_body = self.decompile_range(exhausted..exit, &mut stack.clone())?;
-        Ok(Some((
-            Stmt::WhileStmt {
-                condition: Box::new(condition.test),
-                body,
-                else_body,
-            },
-            exit,
-        )))
+        let next = if sunk.is_some() { end } else { exit };
+        let else_body = self.decompile_range(exhausted..next, &mut stack.clone())?;
+        let mut statements = vec![Stmt::WhileStmt {
+            condition: Box::new(condition.test),
+            body,
+            else_body,
+        }];
+        if let Some((_, continuation)) = sunk {
+            statements.extend(self.decompile_range(continuation, &mut stack.clone())?);
+        }
+        Ok(Some((statements, next)))
+    }
+
+    fn threaded_while(
+        &self,
+        branch: usize,
+        end: usize,
+        condition: &Condition,
+    ) -> Option<(usize, usize)> {
+        // Both exhaustion and break of an inner while can be threaded to
+        // the outer header. 3.14+ uses a separate jump for the false edge.
+        let outer = self.loops.last()?;
+        if !(matches!(self.version, (3, 8 | 9)) || self.version >= (3, 14))
+            || condition.other_start != outer.header
+            || end != outer.body_end
+        {
+            return None;
+        }
+        let latch = self.last_branch_instruction(condition.body_start..end)?;
+        let header = self.target(latch)?;
+        (self.op(latch) == Some(Op::JUMP_BACKWARD) && outer.header < header && header <= branch)
+            .then_some((latch, outer.header))
+    }
+
+    fn split_while_exit(&self, branch: usize, end: usize) -> Option<usize> {
+        if self.version < (3, 14) || self.op(branch) != Some(Op::POP_JUMP_IF_TRUE) {
+            return None;
+        }
+        let jump = self.skip_transparent(branch + 1, end);
+        let body = self.target(branch)?;
+        (jump < body
+            && body < end
+            && self.op(jump) == Some(Op::JUMP_BACKWARD)
+            && self.skip_transparent(jump + 1, body) == body)
+            .then(|| self.target(jump))
+            .flatten()
+    }
+
+    fn while_latch_threaded_to_inner(&self, branch: usize, end: usize) -> Option<usize> {
+        if self.op(branch) != Some(Op::POP_JUMP_IF_FALSE) || self.version < (3, 14) {
+            return None;
+        }
+        let last = self.last_branch_instruction(branch + 1..end)?;
+        let inner = self.target(last)?;
+        if self.op(last) != Some(Op::JUMP_BACKWARD) || !(branch < inner && inner < last) {
+            return None;
+        }
+        let test = self.condition_operand_end(inner, last);
+        let outer = self.split_while_exit(test, last)?;
+        // There is no separate outer latch: the nested while's split pretest
+        // sends exhaustion back to the outer pretest.
+        (outer <= branch
+            && !self.active_loop_header(outer)
+            && self.condition_operand_end(outer, branch) == branch)
+            .then_some(outer)
+    }
+
+    fn while_break_marker(&self, latch: usize, header: usize, exhausted: usize) -> Option<usize> {
+        // 3.14+ can thread a break directly to a line marker after the latch,
+        // leaving no jump instruction on that path.
+        if self.version < (3, 14)
+            || self.op(latch) != Some(Op::JUMP_BACKWARD)
+            || self.target(latch) != Some(header)
+        {
+            return None;
+        }
+        let marker = self.skip_ops(latch + 1, exhausted, BRANCH_PADDING);
+        self.instrs.get(marker).filter(|ins| {
+            marker + 1 == exhausted
+                && ins.op_code == Op::NOP
+                && ins.is_jump_target
+                && ins.starts_line.is_some()
+        })?;
+        Some(marker)
     }
 
     fn find_while_latch(&self, branch: usize, exhausted: usize) -> Option<(usize, usize, usize)> {
+        if let Some(header) = self.while_latch_threaded_to_inner(branch, exhausted) {
+            return Some((exhausted, header, branch + 1));
+        }
         for latch in (branch + 1..exhausted).rev() {
             let ins = self.instrs.get(latch)?;
             let Some(target) = self
@@ -1763,20 +2287,33 @@ impl StructuralDecompiler<'_> {
                 continue;
             }
             if Op::is_conditional_jump(ins.op_code) {
-                if let Some(start) = self.match_latch_operands(branch, latch, target) {
-                    return Some((start, branch, target));
+                if let Some((header, start)) =
+                    self.match_latch_operands(branch, latch, target, false)
+                {
+                    return Some((start, header, target));
                 }
             } else if Op::is_relative_backward_jump(ins.op_code) {
                 let test_branch = (target..latch)
                     .rev()
-                    .find(|&i| !self.op(i).is_some_and(transparent));
-                if let Some(test_branch) = test_branch.filter(|&i| {
-                    self.op(i).is_some_and(Op::is_conditional_jump)
-                        && self.target(i) == Some(exhausted)
-                }) {
-                    if let Some(start) = self.match_latch_operands(branch, test_branch, target) {
-                        return Some((start, branch, target));
-                    }
+                    .find(|&i| !self.op(i).is_some_and(transparent))
+                    .filter(|&i| self.op(i).is_some_and(Op::is_conditional_jump));
+                let Some((test_branch, exit)) =
+                    test_branch.and_then(|i| self.target(i).map(|exit| (i, exit)))
+                else {
+                    continue;
+                };
+                // The pretest and latch can have separate copies of the final
+                // implicit return on 3.12–3.13.
+                let duplicated_exit = matches!(self.version, (3, 12 | 13))
+                    && exit == self.skip_transparent(latch + 1, exhausted)
+                    && self
+                        .matching_none_return(exit, exhausted, exhausted, self.instrs.len())
+                        .is_some_and(|after| self.skip_transparent(after, exhausted) == exhausted);
+                if (exit == exhausted || duplicated_exit)
+                    && let Some((header, start)) =
+                        self.match_latch_operands(branch, test_branch, target, duplicated_exit)
+                {
+                    return Some((start, header, target));
                 }
             }
         }
@@ -1788,8 +2325,22 @@ impl StructuralDecompiler<'_> {
         branch: usize,
         bottom_branch: usize,
         body_start: usize,
-    ) -> Option<usize> {
+        duplicated_exit: bool,
+    ) -> Option<(usize, usize)> {
         let bottom_jumps_to_body = self.target(bottom_branch) == Some(body_start);
+        // 3.12 and 3.13 lower a rotated `or` to an inverted forward test
+        // that skips a separate back edge to the body.
+        let split_backedge = |branch: usize| {
+            if !matches!(self.version, (3, 12 | 13)) {
+                return None;
+            }
+            let jump = self.skip_transparent(branch + 1, bottom_branch);
+            (jump < bottom_branch
+                && self.op(jump) == Some(Op::JUMP_BACKWARD)
+                && self.target(jump) == Some(body_start)
+                && self.target(branch) == Some(self.skip_transparent(jump + 1, bottom_branch)))
+            .then_some(jump)
+        };
         let top = self.instrs.get(..body_start)?.iter().enumerate().rev();
         let bottom = self
             .instrs
@@ -1797,17 +2348,34 @@ impl StructuralDecompiler<'_> {
             .iter()
             .enumerate()
             .rev();
+        let bottom = bottom.filter(|(offset, ins)| {
+            let index = body_start + offset;
+            !transparent(ins.op_code)
+                && (ins.op_code != Op::JUMP_BACKWARD
+                    || self
+                        .last_branch_instruction(body_start..index)
+                        .is_none_or(|branch| {
+                            !self.op(branch).is_some_and(Op::is_conditional_jump)
+                                || split_backedge(branch) != Some(index)
+                        }))
+        });
         let matches =
             top.filter(|(_, ins)| !transparent(ins.op_code))
-                .zip(bottom.filter(|(_, ins)| !transparent(ins.op_code)))
+                .zip(bottom)
                 .enumerate()
                 .take_while(|(position, ((a_index, a), (b_index, b)))| {
                     if Op::is_conditional_jump(a.op_code) {
                         if *position == 0 && bottom_jumps_to_body {
                             return opposite_branch(a.op_code, b.op_code);
                         }
+                        if self.target(*a_index) == Some(body_start)
+                            && split_backedge(body_start + b_index).is_some()
+                        {
+                            return opposite_branch(a.op_code, b.op_code);
+                        }
                         return a.op_code == b.op_code
-                            && (a.target_offset == b.target_offset
+                            && ((*position == 0 && duplicated_exit)
+                                || a.target_offset == b.target_offset
                                 || self
                                     .target(*a_index)
                                     .and_then(|target| target.checked_sub(*a_index))
@@ -1816,10 +2384,39 @@ impl StructuralDecompiler<'_> {
                                     }))
                                     .is_some_and(|(left, right)| left == right));
                     }
-                    condition_operand(a) && a.op_code == b.op_code && a.arg_repr == b.arg_repr
+                    if a.op_code != b.op_code || a.arg_repr != b.arg_repr && !is_jump(a.op_code) {
+                        return false;
+                    }
+                    if a.op_code == Op::JUMP_FORWARD {
+                        // A ternary in the test has an internal jump to the
+                        // value's join in each copy of the test.
+                        let right = body_start + b_index;
+                        return self
+                            .target(*a_index)
+                            .filter(|target| *target <= branch)
+                            .and_then(|target| target.checked_sub(*a_index))
+                            .zip(
+                                self.target(right)
+                                    .filter(|target| *target <= bottom_branch)
+                                    .and_then(|target| target.checked_sub(right)),
+                            )
+                            .is_some_and(|(left, right)| left == right);
+                    }
+                    condition_operand(a)
+                        || self.walrus_copy(*a_index, body_start)
+                        || a_index
+                            .checked_sub(1)
+                            .is_some_and(|copy| self.walrus_copy(copy, body_start))
                 });
         let (_, ((first, _), (other, _))) = matches.last()?;
-        (first < branch).then_some(body_start + other)
+        let prefixes = self
+            .instrs
+            .get(..first)?
+            .iter()
+            .rev()
+            .take_while(|ins| ins.op_code == Op::EXTENDED_ARG)
+            .count();
+        (first < branch).then_some((first - prefixes, body_start + other))
     }
 
     fn inlined_loop_break(
@@ -1827,6 +2424,54 @@ impl StructuralDecompiler<'_> {
         body: Range<usize>,
         continuation: Range<usize>,
     ) -> Option<(usize, usize)> {
+        let (marker, tail) = self.while_break_tail(body)?;
+        let sequence = self.instrs.get(tail)?;
+        continuation
+            .clone()
+            .find(|&candidate| {
+                candidate
+                    .checked_add(sequence.len())
+                    .filter(|&end| end <= continuation.end)
+                    .and_then(|end| self.instrs.get(candidate..end))
+                    .is_some_and(|suffix| {
+                        sequence.iter().zip(suffix).all(|(a, b)| {
+                            a.op_code == b.op_code
+                                && a.op_arg == b.op_arg
+                                && a.arg_repr == b.arg_repr
+                        })
+                    })
+            })
+            .map(|resume| (marker, resume))
+    }
+
+    fn sunk_while_break(
+        &self,
+        mut body: Range<usize>,
+        exhausted: Range<usize>,
+    ) -> Option<(usize, Range<usize>)> {
+        if self.version < (3, 10) {
+            return None;
+        }
+        let normal = self.skip_transparent(exhausted.start, exhausted.end);
+        let terminal = self.last_branch_instruction(normal..exhausted.end)?;
+        if !self.op(terminal).is_some_and(is_terminal) || !self.branch_stays_in(exhausted.clone()) {
+            return None;
+        }
+        // A terminating else suite makes the break the only path to the
+        // continuation. CPython can move it to the break's line marker.
+        let (marker, tail) = self.while_break_tail(body.clone()).or_else(|| {
+            let (marker, tail) = self.while_break_tail(body.end + 1..exhausted.start)?;
+            body.any(|i| self.target(i) == Some(marker))
+                .then_some((marker, tail))
+        })?;
+        let normal_line = self.instrs.get(normal)?.starts_line?;
+        let break_line = self.instrs.get(marker)?.starts_line?;
+        let continuation_line = self.instrs.get(tail.start)?.starts_line?;
+        (break_line < normal_line && self.source_line_at(terminal)? < continuation_line)
+            .then_some((marker, tail))
+    }
+
+    fn while_break_tail(&self, body: Range<usize>) -> Option<(usize, Range<usize>)> {
         let terminal = body
             .clone()
             .rev()
@@ -1849,23 +2494,7 @@ impl StructuralDecompiler<'_> {
         let marker = start
             .checked_sub(1)
             .filter(|&i| body.contains(&i) && self.op(i) == Some(Op::NOP))?;
-        let sequence = self.instrs.get(start..=terminal)?;
-        continuation
-            .clone()
-            .find(|&candidate| {
-                candidate
-                    .checked_add(sequence.len())
-                    .filter(|&end| end <= continuation.end)
-                    .and_then(|end| self.instrs.get(candidate..end))
-                    .is_some_and(|suffix| {
-                        sequence.iter().zip(suffix).all(|(a, b)| {
-                            a.op_code == b.op_code
-                                && a.op_arg == b.op_arg
-                                && a.arg_repr == b.arg_repr
-                        })
-                    })
-            })
-            .map(|resume| (marker, resume))
+        Some((marker, start..terminal + 1))
     }
 
     fn try_while_true(
@@ -1885,13 +2514,25 @@ impl StructuralDecompiler<'_> {
         {
             return Ok(None);
         }
-        let latch = (header + 1..end)
-            .take_while(|&i| self.op(i) != Some(Op::PUSH_EXC_INFO))
-            .find(|&i| {
-                self.target(i) == Some(index)
-                    && self.op(i).is_some_and(Op::is_relative_backward_jump)
-                    && self.op(i - 1) != Some(Op::POP_EXCEPT)
-            });
+        let latch = self.exception_loop_latch(index, end).or_else(|| {
+            let mut backedges = (header + 1..end)
+                .take_while(|&i| self.op(i) != Some(Op::PUSH_EXC_INFO))
+                .filter(|&i| {
+                    self.target(i) == Some(index)
+                        && self.op(i).is_some_and(Op::is_relative_backward_jump)
+                        && self.op(i - 1) != Some(Op::POP_EXCEPT)
+                });
+            let first = backedges.next()?;
+            if self.op(header) == Some(Op::NOP) && self.version >= (3, 14) {
+                // A split conditional in the body can jump back to this
+                // marker before the actual latch.
+                let branch = self.last_branch_instruction(header..first);
+                if branch.is_some_and(|branch| self.split_while_exit(branch, end) == Some(index)) {
+                    return backedges.last().or(Some(first));
+                }
+            }
+            Some(first)
+        });
         let Some(latch) = latch else {
             return Ok(None);
         };
@@ -1899,7 +2540,20 @@ impl StructuralDecompiler<'_> {
         for i in header..latch {
             let op = self.instruction(i)?.op_code;
             if Op::is_conditional_jump(op) {
-                if self.target(i).is_some_and(|target| target >= latch) {
+                if self.target(i).is_some_and(|target| {
+                    target >= latch
+                        || (self.version < (3, 10)
+                            && self
+                                .loops
+                                .last()
+                                .is_some_and(|outer| target == outer.header)
+                            && self.source_line_at(i) == test_line)
+                }) || (self.source_line_at(i) == test_line
+                    && self
+                        .loops
+                        .last()
+                        .is_some_and(|outer| self.split_while_exit(i, latch) == Some(outer.header)))
+                {
                     return Ok(None);
                 }
                 if test_line.is_none() || self.op(header) == Some(Op::NOP) {
@@ -1937,6 +2591,20 @@ impl StructuralDecompiler<'_> {
             }
         }
         let exit = self.loop_exit(index..latch, latch + 1, end);
+        let cleanup = self.skip_transparent(latch + 1, end);
+        let terminal_break = self.version >= (3, 10)
+            && self.code.name == "<module>"
+            && end == self.instrs.len()
+            && exit == latch + 1
+            && (cleanup == end
+                || (self.version >= (3, 12)
+                    && self.instrs.get(cleanup).is_some_and(|ins| {
+                        self.code
+                            .exception_table
+                            .iter()
+                            .any(|entry| entry.target == ins.offset)
+                    })
+                    && self.is_comprehension_cleanup(cleanup..end)));
         let region = LoopRegion {
             header: index,
             body: index,
@@ -1945,6 +2613,7 @@ impl StructuralDecompiler<'_> {
             break_at: None,
             iterator: false,
             inlined_break: false,
+            terminal_break,
         };
         let body = self.decompile_loop_body(index..latch, region, stack)?;
         Ok(Some((
@@ -1953,7 +2622,7 @@ impl StructuralDecompiler<'_> {
                 body,
                 else_body: vec![],
             },
-            exit,
+            if terminal_break { end } else { exit },
         )))
     }
 
@@ -2168,6 +2837,7 @@ fn condition_operand(ins: &Instruction) -> bool {
                 | Op::UNARY_POSITIVE
                 | Op::UNARY_NEGATIVE
                 | Op::UNARY_NOT
+                | Op::TO_BOOL
                 | Op::UNARY_INVERT
                 | Op::COMPARE_OP
                 | Op::IS_OP

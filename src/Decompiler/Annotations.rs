@@ -1,6 +1,8 @@
 //! Reconstruction of eager and deferred annotations.
 
-use super::structural_decompiler::{DecodeResult, StructuralDecompiler, fail, name, operand_text};
+use super::structural_decompiler::{
+    DecodeResult, MAX_DEPTH, StructuralDecompiler, constant, fail, name, operand_name, operand_text,
+};
 use crate::ast::ast_nodes::{ExprNode as Expr, ExpressionSource, StmtNode as Stmt};
 use crate::core::py_bridge::PyBridge;
 use crate::model::fail_fast_exception::FailFastException;
@@ -16,6 +18,52 @@ pub(super) struct Annotation {
 }
 
 impl StructuralDecompiler<'_> {
+    pub(super) fn prepare_class_annotations(&mut self) -> DecodeResult<()> {
+        if self.version < (3, 14) || !self.is_class_body() || !self.has_annotation_cell() {
+            return Ok(());
+        }
+        // Modules install the helper before their first marker. Classes install
+        // it at the end, so read the closure there before decoding the body.
+        let helper = self.instrs.windows(4).rev().find_map(|pair| {
+            let [load, make, closure, store] = pair else {
+                return None;
+            };
+            if load.op_code != Op::LOAD_CONST
+                || make.op_code != Op::MAKE_FUNCTION
+                || closure.op_code != Op::SET_FUNCTION_ATTRIBUTE
+                || closure.op_arg != Some(8)
+                || store.op_code != Op::STORE_NAME
+                || operand_name(store) != "__annotate_func__"
+            {
+                return None;
+            }
+            match load.arg_val.as_ref()? {
+                Value::Code(code)
+                    if code.name == "__annotate__"
+                        && code.free_vars.iter().any(|name| name == ANNOTATION_SET) =>
+                {
+                    Some(code.as_ref())
+                }
+                _ => None,
+            }
+        });
+        if let Some(helper) = helper {
+            if self.depth + 1 >= MAX_DEPTH {
+                return Err(fail("annotation helper nesting exceeds 64 levels"));
+            }
+            let mut child = self.child(helper);
+            child.depth += 1;
+            if let Some(entries) = annotation_entries(&child.decompile()?) {
+                self.deferred_annotations.extend(
+                    entries
+                        .into_iter()
+                        .filter_map(|(marker, annotation)| Some((marker?, annotation))),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn annotation_value(&self, value: Expr) -> DecodeResult<Expr> {
         self.source_annotation(value)?
             .ok_or_else(|| fail("expected a stringified annotation expression"))
@@ -45,6 +93,7 @@ impl StructuralDecompiler<'_> {
 
     pub(super) fn eager_annotation(
         &self,
+        index: usize,
         target: &Expr,
         value: &Expr,
         statements: &mut Vec<Stmt>,
@@ -67,7 +116,12 @@ impl StructuralDecompiler<'_> {
             target: annotation.to_owned(),
             value: Box::new(value),
         };
-        Ok(Some(annotation_after(statements, annotation)))
+        let statement = annotation_after(statements, annotation);
+        Ok(Some(if self.has_folded_annotation_guard(index) {
+            guarded_annotation(statement)
+        } else {
+            statement
+        }))
     }
 
     pub(super) fn defer_annotations(
@@ -94,11 +148,17 @@ impl StructuralDecompiler<'_> {
                     .into_iter()
                     .filter_map(|(marker, annotation)| Some((marker?, annotation))),
             );
-        } else if target == "__annotate_func__"
-            && entries.iter().all(|(marker, _)| marker.is_none())
-        {
+        } else if target == "__annotate_func__" && self.is_class_body() {
+            if entries.iter().any(|(marker, _)| {
+                marker.is_some_and(|marker| !self.deferred_annotations.contains_key(&marker))
+            }) {
+                return false;
+            }
             let mut cursor = 0;
-            for (_, annotation) in entries {
+            for (marker, annotation) in entries {
+                if marker.is_some() {
+                    continue;
+                }
                 let position =
                     statements
                         .iter()
@@ -126,26 +186,23 @@ impl StructuralDecompiler<'_> {
         &self,
         index: usize,
         end: usize,
+        top_level: bool,
         statements: &mut Vec<Stmt>,
     ) -> Option<usize> {
         let future_marker = self.version >= (3, 14)
             && self.code.flags & FUTURE_ANNOTATIONS != 0
-            && self
-                .code
-                .cell_vars
-                .iter()
-                .any(|name| name == ANNOTATION_SET);
+            && self.has_annotation_cell();
         if (!self.deferred_annotations.is_empty() || future_marker)
             && index + 1 < end
             && self.op(index) == Some(Op::BUILD_SET)
             && self.arg(index) == Some(0)
-            && self.op(index + 1) == Some(Op::STORE_NAME)
+            && matches!(self.op(index + 1), Some(Op::STORE_NAME | Op::STORE_DEREF))
             && operand_text(self.instrs.get(index + 1)?) == ANNOTATION_SET
         {
             return Some(index + 2);
         }
         if index + 3 >= end
-            || self.op(index) != Some(Op::LOAD_NAME)
+            || !matches!(self.op(index), Some(Op::LOAD_NAME | Op::LOAD_DEREF))
             || operand_text(self.instrs.get(index)?) != ANNOTATION_SET
             || self.op(index + 1) != Some(Op::LOAD_CONST)
             || self.op(index + 2) != Some(Op::SET_ADD)
@@ -163,8 +220,29 @@ impl StructuralDecompiler<'_> {
                 value: annotation.value.clone(),
             },
         );
-        statements.push(annotated);
+        // Class annotations without a conditional suite don't get a marker.
+        // A marker in the top-level class body implies a folded true suite.
+        statements.push(if top_level && self.is_class_body() {
+            guarded_annotation(annotated)
+        } else {
+            annotated
+        });
         Some(index + 4)
+    }
+
+    fn has_annotation_cell(&self) -> bool {
+        self.code
+            .cell_vars
+            .iter()
+            .any(|name| name == ANNOTATION_SET)
+    }
+}
+
+fn guarded_annotation(annotation: Stmt) -> Stmt {
+    Stmt::IfStmt {
+        condition: Box::new(constant(Some(Value::Bool(true)))),
+        then_body: vec![annotation],
+        else_body: Vec::new(),
     }
 }
 
@@ -181,20 +259,7 @@ fn annotation_entries(body: &[Stmt]) -> Option<Vec<(Option<i32>, Annotation)>> {
         return None;
     };
     let (guard, definitions) = prefix.split_first()?;
-    let Stmt::IfStmt {
-        condition,
-        then_body,
-        else_body,
-    } = guard
-    else {
-        return None;
-    };
-    if !else_body.is_empty()
-        || !matches!(then_body.as_slice(), [Stmt::RaiseStmt { exception: Some(exception), from: None }]
-            if is_name(exception, "NotImplementedError"))
-        || !matches!(condition.as_ref(), Expr::CompareExpr { left, comparators }
-            if is_name(left, "format") && matches!(comparators.as_slice(), [(op, limit)] if op == ">" && is_format_limit(limit)))
-    {
+    if !is_format_guard(guard, "format") {
         return None;
     }
     let mut annotations = Vec::new();
@@ -246,6 +311,15 @@ fn annotation_entries(body: &[Stmt]) -> Option<Vec<(Option<i32>, Annotation)>> {
         ));
     }
     (!annotations.is_empty()).then_some(annotations)
+}
+
+pub(super) fn is_format_guard(stmt: &Stmt, parameter: &str) -> bool {
+    matches!(stmt, Stmt::IfStmt { condition, then_body, else_body }
+        if else_body.is_empty()
+            && matches!(then_body.as_slice(), [Stmt::RaiseStmt { exception: Some(exception), from: None }]
+                if is_name(exception, "NotImplementedError"))
+            && matches!(condition.as_ref(), Expr::CompareExpr { left, comparators }
+                if is_name(left, parameter) && matches!(comparators.as_slice(), [(op, limit)] if op == ">" && is_format_limit(limit))))
 }
 
 fn is_format_limit(limit: &Expr) -> bool {

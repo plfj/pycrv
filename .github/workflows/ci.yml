@@ -55,11 +55,28 @@ jobs:
             Windows) jobs=$NUMBER_OF_PROCESSORS ;;
           esac
           printf 'count=%d\n' "$jobs" >> "$GITHUB_OUTPUT"
-      - run: cargo test --locked --all-features -j${{ steps.cargo-jobs.outputs.count }}
-      - name: Verify a compiled Python file
-        run: |
-          python -c "from pathlib import Path; import py_compile; Path('roundtrip.py').write_text('class Example:\n    __firstlineno__ = 200\n    line_alias = 1\n\ndef describe(value):\n    assert value\n    return value in {\'omega\', \'beta\', \'alpha\'}, f\'{value!r}\'\n\nprint(Example.__firstlineno__, Example.line_alias, describe(\'alpha\'))\n', encoding='utf-8'); py_compile.compile('roundtrip.py', cfile='roundtrip.pyc', doraise=True)"
-          cargo run --locked --all-features -j${{ steps.cargo-jobs.outputs.count }} -- decompile roundtrip.pyc -o recovered.py --verify
+      - name: Decompile and verify fixtures (CPython ${{ matrix.python }})
+        env:
+          PYCRV_REQUIRED_CPYTHON: ${{ matrix.python }}
+        run: cargo test --locked --all-features --test decompile_verify -j${{ steps.cargo-jobs.outputs.count }}
+
+  benchmark:
+    name: CLI benchmark (CPython 3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Build the release CLI
+        run: cargo build --release --locked --all-features -j"$(nproc)"
+      - name: Measure CLI workloads
+        shell: bash
+        run: python3.14 -I -S -B benchmarks/cli.py target/release/pycrv | tee -a "$GITHUB_STEP_SUMMARY"
 
   security:
     runs-on: ubuntu-latest

@@ -6,7 +6,8 @@ use super::compiler_artifacts::CompilerArtifacts;
 use super::control_structures::{branch_test, combine_bool};
 use super::instruction_execution::call;
 use super::structural_decompiler::{
-    DecodeResult, MAX_DEPTH, Recognition, StructuralDecompiler, fail, is_store, name, operand_text,
+    DecodeResult, MAX_DEPTH, Recognition, StructuralDecompiler, fail, is_store, name, operand_name,
+    operand_text,
 };
 use super::symbolic_stack::SymbolicStack;
 use crate::ast::ast_nodes::{ComprehensionClause, ExprNode as Expr};
@@ -18,6 +19,11 @@ struct ComprehensionParts {
     clauses: Vec<ComprehensionClause>,
     element: Box<Expr>,
     key: Option<Box<Expr>>,
+}
+
+pub(super) struct InlinedComprehension {
+    pub(super) value: Expr,
+    pub(super) store: Option<usize>,
 }
 
 impl StructuralDecompiler<'_> {
@@ -63,7 +69,7 @@ impl StructuralDecompiler<'_> {
         index: usize,
         end: usize,
         stack: &mut SymbolicStack,
-    ) -> Recognition<Expr> {
+    ) -> Recognition<InlinedComprehension> {
         if stack.count() == 0
             || !matches!(
                 self.op(index),
@@ -119,29 +125,113 @@ impl StructuralDecompiler<'_> {
         if next > end {
             return Err(fail("comprehension cleanup is outside its enclosing block"));
         }
-        let mut restored = 0;
-        while next < end && restored < clear_vars.len() {
-            let op = self.instruction(next)?.op_code;
-            if is_store(op) && clear_vars.contains(&operand_text(self.instruction(next)?)) {
-                restored += 1;
-            } else if !matches!(op, Op::SWAP | Op::EXTENDED_ARG | Op::NOT_TAKEN | Op::NOP) {
-                break;
-            }
-            next += 1;
-        }
+        let (store, next) = if let Some(after) = self.comprehension_store(next, end, &clear_vars) {
+            (Some(next), after)
+        } else {
+            (
+                None,
+                self.skip_comprehension_restores(next, end, &clear_vars),
+            )
+        };
         let iterator = stack.pop()?;
         let iterator = if index >= 2
             && matches!(self.op(index - 1), Some(Op::GET_ITER | Op::GET_AITER))
             && matches!(iterator, Expr::NameExpr { .. })
+            && self.source_line_at(index - 2) != self.source_line_at(index)
         {
             self.preserve_comprehension_line(index - 2, iterator)
         } else {
             iterator
         };
-        let expression = self
+        let value = self
             .comprehension_parts(header, exhausted, iterator)?
             .into_expression(kind, &self.code.name)?;
-        Ok(Some((expression, next)))
+        Ok(Some((InlinedComprehension { value, store }, next)))
+    }
+
+    fn comprehension_store(&self, start: usize, end: usize, cleared: &[String]) -> Option<usize> {
+        let store = self
+            .instrs
+            .get(start)
+            .filter(|ins| ins.op_code == Op::STORE_FAST)?;
+        if cleared.iter().any(|name| name == operand_name(store)) {
+            return None;
+        }
+        // The optimizer can eliminate the final SWAP by moving the result store
+        // before the restores. The last saved local is then deepest on the stack.
+        let (deepest, rest) = cleared.split_last()?;
+        let mut cursor = start + 1;
+        for expected in rest.iter().rev().chain([deepest]) {
+            cursor = self.skip_ops(cursor, end, &[Op::EXTENDED_ARG]);
+            let ins = self.instrs.get(cursor).filter(|ins| {
+                cursor < end && ins.op_code == Op::STORE_FAST && !ins.is_jump_target
+            })?;
+            if operand_name(ins) != expected {
+                return None;
+            }
+            cursor += 1;
+        }
+        Some(cursor)
+    }
+
+    fn skip_comprehension_restores(&self, start: usize, end: usize, cleared: &[String]) -> usize {
+        let mut restored = 0;
+        let mut next = start;
+        while let Some(ins) = self
+            .instrs
+            .get(next)
+            .filter(|_| next < end && restored < cleared.len())
+        {
+            if is_store(ins.op_code) && cleared.contains(&operand_text(ins)) {
+                restored += 1;
+            } else if !matches!(
+                ins.op_code,
+                Op::SWAP | Op::EXTENDED_ARG | Op::NOT_TAKEN | Op::NOP
+            ) {
+                break;
+            }
+            next += 1;
+        }
+        next
+    }
+
+    pub(super) fn is_comprehension_cleanup(&self, range: Range<usize>) -> bool {
+        // Adjacent exceptional restores can share an exception table entry
+        // when each reraises to the enclosing handler.
+        let mut index = range.start;
+        for _ in range.clone() {
+            if index == range.end {
+                return true;
+            }
+            let Some(restores) = self
+                .arg(index + 2)
+                .and_then(|arg| usize::try_from(arg).ok())
+            else {
+                return false;
+            };
+            if restores < 2
+                || self.op(index) != Some(Op::SWAP)
+                || self.arg(index) != Some(2)
+                || self.op(index + 1) != Some(Op::POP_TOP)
+                || self.op(index + 2) != Some(Op::SWAP)
+            {
+                return false;
+            }
+            let start = index + 3;
+            let reraise = self.skip_ops(start, range.end, &[Op::STORE_FAST, Op::EXTENDED_ARG]);
+            if reraise >= range.end
+                || self.op(reraise) != Some(Op::RERAISE)
+                || self.arg(reraise) != Some(0)
+                || (start..reraise)
+                    .filter(|&i| self.op(i) == Some(Op::STORE_FAST))
+                    .count()
+                    != restores - 1
+            {
+                return false;
+            }
+            index = self.skip_transparent(reraise + 1, range.end);
+        }
+        false
     }
 
     fn comprehension_end(&self, header: usize, limit: usize) -> DecodeResult<usize> {
@@ -194,13 +284,21 @@ impl StructuralDecompiler<'_> {
                     (clause, cursor) = self.comprehension_clause(header, end, iterator)?;
                     operand_start = cursor;
                 }
-                Op::YIELD_VALUE | Op::LIST_APPEND | Op::SET_ADD | Op::MAP_ADD => {
+                Op::YIELD_VALUE | Op::LIST_APPEND | Op::SET_ADD | Op::MAP_ADD
+                    if self.arg(cursor) != Some(1) || op == Op::YIELD_VALUE =>
+                {
                     let element = Box::new(inner.pop()?);
                     let key = if op == Op::MAP_ADD {
                         Some(Box::new(inner.pop()?))
                     } else {
                         None
                     };
+                    if self.op(operand_start.saturating_sub(1)) == Some(Op::STORE_FAST) {
+                        // The element precedes the binding in source. Break at
+                        // the binding so the two operations stay on separate lines.
+                        clause.target =
+                            self.preserve_comprehension_line(operand_start, clause.target);
+                    }
                     clauses.push(clause);
                     return Ok(ComprehensionParts {
                         clauses,
@@ -215,10 +313,15 @@ impl StructuralDecompiler<'_> {
                         self.try_await_or_yield_from(cursor, end, &mut inner)?
                     {
                         Some(result)
-                    } else if let Some(result) =
+                    } else if let Some(result) = self.try_genexpr_collection(cursor, end)? {
+                        Some(result)
+                    } else if let Some((comprehension, next)) =
                         self.try_inlined_comprehension(cursor, end, &mut inner)?
                     {
-                        Some(result)
+                        if comprehension.store.is_some() {
+                            return Err(fail("unexpected assignment in comprehension"));
+                        }
+                        Some((comprehension.value, next))
                     } else if let Some(result) = self.try_short_circuit(cursor, end, &mut inner)? {
                         Some(result)
                     } else if let Some(result) = self.try_ternary(cursor, end, &mut inner)? {
@@ -229,9 +332,9 @@ impl StructuralDecompiler<'_> {
                     if let Some((value, next)) = value {
                         inner.push_checked(value)?;
                         cursor = next;
-                    } else if Op::is_conditional_jump(op) {
-                        let (condition, threaded, next) =
-                            self.comprehension_filter(cursor, header, end, &mut inner)?;
+                    } else if let Some(((condition, threaded), next)) =
+                        self.comprehension_filter(cursor, header, end, &mut inner)?
+                    {
                         let condition = if threaded {
                             self.preserve_comprehension_line(operand_start, condition)
                         } else {
@@ -326,19 +429,30 @@ impl StructuralDecompiler<'_> {
         header: usize,
         end: usize,
         stack: &mut SymbolicStack,
-    ) -> DecodeResult<(Expr, bool, usize)> {
+    ) -> Recognition<(Expr, bool)> {
+        if let Some(((test, threaded), next)) =
+            self.comprehension_comparison_filter(index, header, end, stack)?
+        {
+            stack.pop_count(2)?;
+            return Ok(Some(((test, threaded), next)));
+        }
         let ins = self.instruction(index)?;
+        if !Op::is_conditional_jump(ins.op_code) {
+            return Ok(None);
+        }
         let target = self.require_target(ins)?;
         let back = self.skip_transparent(index + 1, end);
         if target > back && target < end && self.filter_rejects(back, header, end) {
-            return Ok((branch_test(stack.pop()?, ins.op_code, true), true, target));
+            return Ok(Some((
+                (branch_test(stack.pop()?, ins.op_code, true), true),
+                target,
+            )));
         }
         if self.filter_rejects(target, header, end) {
-            return Ok((
-                branch_test(stack.pop()?, ins.op_code, false),
-                false,
+            return Ok(Some((
+                (branch_test(stack.pop()?, ins.op_code, false), false),
                 index + 1,
-            ));
+            )));
         }
         if target > index + 1 && target < end {
             let candidate =
@@ -360,7 +474,7 @@ impl StructuralDecompiler<'_> {
                         let left = branch_test(stack.pop()?, ins.op_code, true);
                         let right =
                             branch_test(right, self.instruction(candidate)?.op_code, positive);
-                        return Ok((combine_bool("or", left, right), positive, target));
+                        return Ok(Some(((combine_bool("or", left, right), positive), target)));
                     }
                 }
             }
@@ -369,6 +483,38 @@ impl StructuralDecompiler<'_> {
             "unrecognized comprehension branch at offset {}",
             ins.offset
         )))
+    }
+
+    fn comprehension_comparison_filter(
+        &mut self,
+        index: usize,
+        header: usize,
+        end: usize,
+        stack: &SymbolicStack,
+    ) -> Recognition<(Expr, bool)> {
+        let Some((test, branch, cleanup)) = self.comparison_branch_parts(index, end, stack)? else {
+            return Ok(None);
+        };
+        let pop = self.skip_transparent(cleanup, end);
+        if pop >= end || self.op(pop) != Some(Op::POP_TOP) {
+            return Ok(None);
+        }
+        // Early failure discards the saved comparator before resuming the loop.
+        // A failed final link has already consumed both of its operands.
+        let ins = self.instruction(branch)?;
+        let target = self.require_target(ins)?;
+        let fallthrough = self.skip_transparent(branch + 1, end);
+        let (success, failure, threaded) = match ins.op_code {
+            Op::POP_JUMP_IF_TRUE => (target, fallthrough, true),
+            Op::POP_JUMP_IF_FALSE => (fallthrough, target, false),
+            _ => return Ok(None),
+        };
+        let next = self.resolve_forward_jump(success);
+        Ok((next > branch
+            && next < end
+            && self.filter_rejects(failure, header, end)
+            && self.filter_rejects(pop + 1, header, end))
+        .then_some(((test, threaded), next)))
     }
 
     fn filter_rejects(&self, index: usize, header: usize, end: usize) -> bool {

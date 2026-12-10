@@ -18,6 +18,10 @@ path = "src/lib.rs"
 name = "pycrv"
 path = "src/Program.rs"
 
+[[test]]
+name = "decompile_verify"
+path = "tests/DecompileVerify.rs"
+
 [dependencies]
 unicode-ident = "1.0.27"
 

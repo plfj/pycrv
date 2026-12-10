@@ -90,6 +90,9 @@ fn collect_direct(
 ) -> io::Result<Output> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     loop {
+        // Sample the deadline before checking for exit so that a scheduling
+        // delay after try_wait does not make its status stale at the deadline.
+        let expired = Instant::now() >= deadline;
         let status = child.try_wait()?;
         let sizes = (stdout.len(), stderr.len());
         read_available(&mut stdout_pipe, &mut stdout, stdout_limit, "stdout")?;
@@ -103,7 +106,7 @@ fn collect_direct(
                 stderr,
             });
         }
-        if Instant::now() >= deadline {
+        if expired {
             return Err(timed_out());
         }
         if sizes == (stdout.len(), stderr.len()) {
@@ -188,6 +191,7 @@ fn collect(
         }
     }
     loop {
+        let expired = Instant::now() >= deadline;
         if let Some(status) = child.try_wait()? {
             if status.success() {
                 if let Some(error) = stdin_error {
@@ -200,7 +204,7 @@ fn collect(
                 stderr,
             });
         }
-        if Instant::now() >= deadline {
+        if expired {
             return Err(timed_out());
         }
         thread::sleep(Duration::from_millis(5));
@@ -230,31 +234,46 @@ fn timed_out() -> io::Error {
 
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
-    use super::{Command, Duration, capture};
+    use super::{Command, Duration, capture, io};
     use crate::core::python_locator::PythonLocator;
+    use crate::core::temporary_directory::TemporaryDirectory;
     use std::path::Path;
 
     #[test]
     fn captures_direct_child_that_leaves_a_pipe_open() {
-        let Ok((interpreter, argument)) = PythonLocator::find(Path::new("fixture.py"), None) else {
-            return;
+        let (interpreter, argument) = match PythonLocator::find(Path::new("fixture.py"), None) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            result => result.expect("probe CPython"),
         };
         let mut command = Command::new(interpreter);
         if !argument.is_empty() {
             command.arg(argument);
         }
+        let directory =
+            TemporaryDirectory::new("inherited_pipes").expect("create pipe hold marker");
+        let script = r"
+import subprocess, sys
+
+# Keep the inherited pipes open until the Rust test releases this directory.
+# Stop after a minute if the test process is interrupted.
+hold = '''
+import os, sys, time
+for _ in range(600):
+    if not os.path.isdir(sys.argv[1]):
+        break
+    time.sleep(0.1)
+'''
+subprocess.Popen([sys.executable, '-I', '-S', '-c', hold, sys.argv[1]],
+                 stdout=sys.stdout, stderr=sys.stderr)
+sys.stdout.write('stdout')
+sys.stderr.write('stderr')
+";
         let output = capture(
-            command.args([
-                "-I",
-                "-S",
-                "-c",
-                "import subprocess, sys; \
-                 subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(6)'], \
-                                  stdout=sys.stdout, stderr=sys.stderr); \
-                 sys.stdout.write('stdout'); sys.stderr.write('stderr')",
-            ]),
+            command
+                .args(["-I", "-S", "-c", script])
+                .arg(directory.path()),
             None,
-            Duration::from_secs(3),
+            Duration::from_secs(30),
             1024,
         )
         .expect("capture direct child's output");

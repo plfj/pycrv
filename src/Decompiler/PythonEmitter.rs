@@ -604,6 +604,10 @@ impl PythonEmitter {
                 self.sb.push_str(": ")?;
                 self.write_expr(bound, 2, depth)?;
             }
+            if let Some(default) = &parameter.default {
+                self.sb.push_str(" = ")?;
+                self.write_expr(default, 2, depth)?;
+            }
         }
         self.sb.push(']')
     }
@@ -1974,6 +1978,7 @@ mod tests {
                     name: invalid.clone(),
                     stars: ParameterStars::None,
                     bound: None,
+                    default: None,
                 }],
                 value: Box::new(name("value")),
             },

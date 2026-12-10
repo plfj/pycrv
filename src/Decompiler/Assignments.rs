@@ -95,6 +95,7 @@ impl StructuralDecompiler<'_> {
                 | Op::BUILD_SLICE
                 | Op::BUILD_TUPLE
                 | Op::UNARY_NEGATIVE
+                | Op::TO_BOOL
                 | Op::KW_NAMES
                 | Op::CALL
                 | Op::LEGACY_CALL_FUNCTION_KW
@@ -116,10 +117,35 @@ impl StructuralDecompiler<'_> {
         if count > end.saturating_sub(position) {
             return Err(invalid_operand());
         }
-        AstBudget::new().collection_items(count, size_of::<Expr>())?;
+        let mut budget = AstBudget::new();
+        budget.collection_items(count, size_of::<Expr>())?;
         let mut elements = Vec::new();
+        let mut repeated = None;
         for i in 0..count {
-            let Some((target, next)) = self.parse_target(position, end, depth)? else {
+            position = self.skip_ops(position, end, &[Op::EXTENDED_ARG]);
+            let binding = if self.version >= (3, 13) && self.op(position) == Some(Op::POP_TOP) {
+                // The optimizer replaces adjacent stores to the same fast local
+                // with pops, retaining the final store and its operand.
+                let variable = if let Some(variable) = repeated {
+                    variable
+                } else {
+                    let store = self.skip_ops(position + 1, end, &[Op::POP_TOP, Op::EXTENDED_ARG]);
+                    let Some(store) = self.instrs.get(store).filter(|ins| {
+                        store < end && ins.op_code == Op::STORE_FAST && !ins.is_jump_target
+                    }) else {
+                        return Ok(None);
+                    };
+                    let variable = operand_name(store);
+                    repeated = Some(variable);
+                    variable
+                };
+                budget.collection_items(1, variable.len())?;
+                Some((name(variable), position + 1))
+            } else {
+                repeated = None;
+                self.parse_target(position, end, depth)?
+            };
+            let Some((target, next)) = binding else {
                 return Ok(None);
             };
             elements.push(if Some(i) == star {
@@ -138,7 +164,7 @@ impl StructuralDecompiler<'_> {
         end: usize,
         stack: &mut SymbolicStack,
     ) -> Recognition<Stmt> {
-        if let Some(result) = self.try_swap_unpack_assignment(index, end)? {
+        if let Some(result) = self.try_rotated_assignment(index, end, stack)? {
             return Ok(Some(result));
         }
         if stack.count() > 0 && matches!(self.op(index), Some(Op::UNPACK_SEQUENCE | Op::UNPACK_EX))
@@ -184,44 +210,50 @@ impl StructuralDecompiler<'_> {
         Ok(None)
     }
 
-    fn try_swap_unpack_assignment(&mut self, index: usize, end: usize) -> Recognition<Stmt> {
-        if index + 4 >= end
-            || self.op(index + 2) != Some(Op::SWAP)
-            || self.arg(index + 2) != Some(2)
-            || !self.op(index + 3).is_some_and(is_store)
-            || !matches!(
-                self.op(index + 4),
-                Some(Op::UNPACK_SEQUENCE | Op::UNPACK_EX)
-            )
+    fn try_rotated_assignment(
+        &mut self,
+        index: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+    ) -> Recognition<Stmt> {
+        // The peephole optimizer reverses the values for left-to-right stores
+        // when the tuple on the right has two or three items.
+        let (count, mut cursor) = match (self.op(index), self.arg(index)) {
+            (Some(Op::LEGACY_ROT_TWO | Op::SWAP), None | Some(2)) => (2, index + 1),
+            (Some(Op::LEGACY_ROT_THREE), None)
+                if self.op(index + 1) == Some(Op::LEGACY_ROT_TWO) =>
+            {
+                (3, index + 2)
+            }
+            (Some(Op::SWAP), Some(3)) => (3, index + 1),
+            _ => return Ok(None),
+        };
+        if usize::try_from(count).map_or(true, |count| stack.count() < count) {
+            return Ok(None);
+        }
+        let mut elements = Vec::new();
+        for _ in 0..count {
+            let Some((target, next)) = self.parse_target(cursor, end, 0)? else {
+                return Ok(None);
+            };
+            elements.push(target);
+            cursor = next;
+        }
+        if self
+            .instrs
+            .get(index + 1..cursor)
+            .is_none_or(|instructions| instructions.iter().any(|ins| ins.is_jump_target))
         {
             return Ok(None);
         }
-        let mut values = SymbolicStack::default();
-        let mut statements = Vec::new();
-        for i in index..index + 2 {
-            if self
-                .execute_instruction(i, &mut values, &mut statements)
-                .is_err()
-            {
-                return Ok(None);
-            }
-        }
-        if values.count() != 2 || !statements.is_empty() {
-            return Ok(None);
-        }
-        let Some((first, _)) = self.parse_target(index + 3, end, 0)? else {
-            return Ok(None);
-        };
-        let Some((second, next)) = self.parse_unpack_group(index + 4, end, 0)? else {
-            return Ok(None);
-        };
-        let target = Expr::TupleExpr {
-            elements: vec![first, second],
-        };
-        let value = Expr::TupleExpr {
-            elements: values.pop_count(2)?,
-        };
-        Ok(Some((assignment(vec![target], value), next)))
+        let values = stack.pop_count(count)?;
+        Ok(Some((
+            assignment(
+                vec![Expr::TupleExpr { elements }],
+                Expr::TupleExpr { elements: values },
+            ),
+            cursor,
+        )))
     }
 
     pub(super) fn try_chained_assignment(
@@ -260,16 +292,20 @@ impl StructuralDecompiler<'_> {
         self.op(index) == Some(Op::COPY) && self.arg(index) == Some(1)
     }
 
+    pub(super) fn walrus_copy(&self, index: usize, end: usize) -> bool {
+        index + 1 < end
+            && (self.is_copy_top(index) || self.op(index) == Some(Op::LEGACY_DUP_TOP))
+            && self.op(index + 1).is_some_and(is_store)
+    }
+
     pub(super) fn try_walrus(
         &self,
         index: usize,
         end: usize,
         stack: &mut SymbolicStack,
     ) -> Recognition<Expr> {
-        if index + 1 >= end
-            || stack.count() == 0
-            || !(self.is_copy_top(index) || self.op(index) == Some(Op::LEGACY_DUP_TOP))
-            || !self.op(index + 1).is_some_and(is_store)
+        if stack.count() == 0
+            || !self.walrus_copy(index, end)
             || index.checked_sub(1).is_some_and(|prev| {
                 matches!(
                     self.op(prev),

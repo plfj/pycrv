@@ -78,6 +78,9 @@ impl PythonLocator {
     }
 
     /// Finds a working `CPython` command for a source or bytecode file.
+    ///
+    /// If no candidate matches and any probe times out, returns
+    /// [`io::ErrorKind::TimedOut`] instead of [`io::ErrorKind::NotFound`].
     pub fn find(path: &Path, version_hint: Option<&str>) -> io::Result<(PathBuf, String)> {
         Self::find_interpreter(&Self::request(path, version_hint))
     }
@@ -133,10 +136,14 @@ impl PythonLocator {
         }
 
         let mut failures = Vec::new();
+        let mut failure_kind = io::ErrorKind::NotFound;
         for (program, argument) in candidates {
             match Self::probe(&program, &argument, version.as_deref(), *magic) {
                 Ok(()) => return Ok((program, argument)),
                 Err(error) => {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        failure_kind = io::ErrorKind::TimedOut;
+                    }
                     let command = if argument.is_empty() {
                         program.display().to_string()
                     } else {
@@ -147,7 +154,7 @@ impl PythonLocator {
             }
         }
         Err(io::Error::new(
-            io::ErrorKind::NotFound,
+            failure_kind,
             format!(
                 "could not find CPython {requested} ({})",
                 failures.join("; ")

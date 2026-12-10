@@ -72,6 +72,15 @@ impl StructuralDecompiler<'_> {
             | Op::POP_TOP => {
                 Self::execute_stack(ins, stack, statements)?;
             }
+            Op::UNPACK_SEQUENCE
+                if self.in_type_param_default
+                    && ins.op_arg == Some(1)
+                    && self.op(self.skip_transparent(index + 1, self.instrs.len()))
+                        == Some(Op::RETURN_VALUE) =>
+            {
+                let value = stack.pop()?;
+                stack.push_checked(starred(value))?;
+            }
             Op::BUILD_TUPLE
             | Op::BUILD_LIST
             | Op::BUILD_SET
@@ -93,11 +102,12 @@ impl StructuralDecompiler<'_> {
             | Op::LIST_EXTEND
             | Op::UNPACK_SEQUENCE
             | Op::UNPACK_EX => {
-                Self::execute_collection(ins, stack)?;
+                self.execute_collection(ins, stack)?;
             }
             Op::UNARY_POSITIVE
             | Op::UNARY_NEGATIVE
             | Op::UNARY_NOT
+            | Op::TO_BOOL
             | Op::UNARY_INVERT
             | Op::BINARY_OP
             | Op::COMPARE_OP
@@ -207,7 +217,9 @@ impl StructuralDecompiler<'_> {
                 let key = stack.pop()?;
                 let target = subscript(stack.pop()?, key);
                 let value = stack.pop()?;
-                if let Some(annotation) = self.eager_annotation(&target, &value, statements)? {
+                if let Some(annotation) =
+                    self.eager_annotation(index, &target, &value, statements)?
+                {
                     annotation
                 } else {
                     store_statement(target, value)
@@ -472,6 +484,7 @@ impl StructuralDecompiler<'_> {
             Op::UNARY_POSITIVE => unary("+", stack.pop()?),
             Op::UNARY_NEGATIVE => unary("-", stack.pop()?),
             Op::UNARY_NOT => unary("not", stack.pop()?),
+            Op::TO_BOOL => unary("not", unary("not", stack.pop()?)),
             Op::UNARY_INVERT => unary("~", stack.pop()?),
             Op::BINARY_OP => {
                 let right = stack.pop()?;
@@ -504,7 +517,7 @@ impl StructuralDecompiler<'_> {
         stack.push_checked(expr)
     }
 
-    fn execute_collection(ins: &Instruction, stack: &mut SymbolicStack) -> DecodeResult<()> {
+    fn execute_collection(&self, ins: &Instruction, stack: &mut SymbolicStack) -> DecodeResult<()> {
         let count = ins.op_arg.unwrap_or_default();
         let expr = match ins.op_code {
             Op::BUILD_TUPLE => Expr::TupleExpr {
@@ -553,11 +566,20 @@ impl StructuralDecompiler<'_> {
             | Op::LEGACY_BUILD_TUPLE_UNPACK
             | Op::LEGACY_BUILD_TUPLE_UNPACK_WITH_CALL => {
                 let mut elements = Vec::new();
-                for item in stack.pop_count(count)? {
-                    if let Expr::TupleExpr { elements: tuple } = item {
-                        elements.extend(tuple);
-                    } else {
-                        elements.push(starred(item));
+                for (item, load) in stack.pop_count_with(count, |item, load| (item, load))? {
+                    match item {
+                        Expr::TupleExpr { elements: tuple } => elements.extend(tuple),
+                        Expr::ConstantExpr {
+                            value: Some(Value::Tuple(items)),
+                        } if load.is_some_and(|index| {
+                            self.compiler_artifacts.is_packed_positional_tuple(index)
+                        }) =>
+                        {
+                            // 3.8 compiled runs between splats as BUILD_TUPLE,
+                            // folded later than an explicitly starred tuple.
+                            elements.extend(items.into_iter().map(constant));
+                        }
+                        item => elements.push(starred(item)),
                     }
                 }
                 if ins.op_code == Op::LEGACY_BUILD_LIST_UNPACK {
@@ -622,10 +644,13 @@ impl StructuralDecompiler<'_> {
         let value = match ins.op_code {
             Op::LIST_EXTEND => match stack.pop()? {
                 Expr::ListExpr { mut elements } => {
-                    let literal = if elements.is_empty() {
-                        constant_elements(&source)?
-                    } else {
-                        None
+                    // CPython folds a list display of at least three constants
+                    // into BUILD_LIST 0 followed by an extension from a tuple.
+                    let literal = match &source {
+                        Expr::ConstantExpr {
+                            value: Some(Value::Tuple(items)),
+                        } if elements.is_empty() && items.len() >= 3 => constant_elements(&source)?,
+                        _ => None,
                     };
                     if let Some(literal) = literal {
                         elements.extend(literal);
@@ -729,22 +754,7 @@ impl StructuralDecompiler<'_> {
                 };
                 formatted(stack.pop()?, conversion(arg & 3), spec)
             }
-            _ => {
-                let parts = stack.pop_count(arg)?;
-                let mut text = String::new();
-                for part in &parts {
-                    let Expr::ConstantExpr {
-                        value: Some(Value::String(fragment)),
-                    } = part
-                    else {
-                        return stack.push_checked(Expr::JoinedStrExpr { parts });
-                    };
-                    // The fragments came from the byte-budgeted stack, so their
-                    // total UTF-8 size is already bounded.
-                    text.push_str(fragment);
-                }
-                constant(Some(Value::String(text)))
-            }
+            _ => joined_string(stack.pop_count(arg)?),
         };
         stack.push_checked(expr)
     }
@@ -875,7 +885,10 @@ impl StructuralDecompiler<'_> {
         match ins.op_code {
             Op::RETURN_CONST => {
                 if self.code.name != "<module>"
-                    && (ins.arg_val.is_some() || index + 1 < self.instrs.len())
+                    && (self.is_class_body()
+                        || self.in_type_param_default
+                        || ins.arg_val.is_some()
+                        || index + 1 < self.instrs.len())
                 {
                     statements.push(return_stmt(constant(ins.arg_val.clone()), true));
                 }
@@ -897,7 +910,9 @@ impl StructuralDecompiler<'_> {
                             self.op(self.skip_transparent(index + 1, self.instrs.len())),
                             Some(Op::PUSH_EXC_INFO | Op::COPY | Op::RERAISE)
                         );
-                    let must_keep = !is_none(&value)
+                    let must_keep = self.is_class_body()
+                        || self.in_type_param_default
+                        || !is_none(&value)
                         || !is_trailing
                         || if is_last {
                             operand_is_target
@@ -952,6 +967,67 @@ impl StructuralDecompiler<'_> {
             }
         }
         Ok(())
+    }
+}
+
+fn joined_string(mut parts: Vec<Expr>) -> Expr {
+    if let Some(prefix) = parts.first_mut() {
+        let mut wrapper = std::mem::replace(prefix, constant(None));
+        if let Some(literal) = folded_string_prefix(&mut wrapper)
+            && matches!(
+                literal,
+                Expr::ConstantExpr {
+                    value: Some(Value::String(_))
+                }
+            )
+        {
+            std::mem::swap(prefix, literal);
+            *literal = Expr::JoinedStrExpr { parts };
+            return wrapper;
+        }
+        *prefix = wrapper;
+    }
+    let mut text = String::new();
+    for part in &parts {
+        let Expr::ConstantExpr {
+            value: Some(Value::String(fragment)),
+        } = part
+        else {
+            return Expr::JoinedStrExpr { parts };
+        };
+        // The fragments came from the byte-budgeted stack.
+        text.push_str(fragment);
+    }
+    constant(Some(Value::String(text)))
+}
+
+fn folded_string_prefix(expression: &mut Expr) -> Option<&mut Expr> {
+    // Retained tests are first attached to the literal load. A string prefix
+    // cannot contain a field there: the test belongs to the whole expression.
+    match expression {
+        Expr::BoolOpExpr { op, values } => match values.as_mut_slice() {
+            [
+                Expr::ConstantExpr {
+                    value: Some(Value::Bool(test)),
+                },
+                value,
+            ] if (*test && op == "and") || (!*test && op == "or") => Some(value),
+            _ => None,
+        },
+        Expr::TernaryExpr {
+            condition,
+            if_false,
+            ..
+        } if matches!(
+            condition.as_ref(),
+            Expr::ConstantExpr {
+                value: Some(Value::Bool(false))
+            }
+        ) =>
+        {
+            Some(if_false)
+        }
+        _ => None,
     }
 }
 

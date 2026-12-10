@@ -87,6 +87,8 @@ pub struct TypeParameter {
     pub stars: ParameterStars,
     /// A bound or tuple of constraints, if present.
     pub bound: Option<Box<ExprNode>>,
+    /// A default type expression, if present (`CPython` 3.13+).
+    pub default: Option<Box<ExprNode>>,
 }
 
 /// An expression spelling parsed by the originating version of `CPython`.

@@ -688,6 +688,26 @@ impl PyBridge {
                 }
             }
         }
+        let mut consumer = None;
+        for instruction in instructions.iter_mut().rev() {
+            if matches!(instruction.op_code, OpCodes::EXTENDED_ARG | OpCodes::CACHE) {
+                continue;
+            }
+            let opcode = instruction.op_code;
+            if opcode == OpCodes::TO_BOOL
+                && matches!(
+                    consumer,
+                    Some(
+                        OpCodes::POP_JUMP_IF_FALSE | OpCodes::POP_JUMP_IF_TRUE | OpCodes::UNARY_NOT
+                    )
+                )
+            {
+                // A test or a single `not` generates its own coercion. Retain
+                // the opcode name for the comparer, but decode only its consumer.
+                instruction.op_code = OpCodes::NOP;
+            }
+            consumer = Some(opcode);
+        }
         code.instructions = instructions;
         code.validate_control_flow()
     }
@@ -716,8 +736,7 @@ impl PyBridge {
             | "BEGIN_FINALLY"
             | "POP_FINALLY"
             | "WITH_CLEANUP_START"
-            | "WITH_CLEANUP_FINISH"
-            | "TO_BOOL" => (OpCodes::NOP, ins.op_name.as_str()),
+            | "WITH_CLEANUP_FINISH" => (OpCodes::NOP, ins.op_name.as_str()),
             "NOT_TAKEN" => (OpCodes::NOT_TAKEN, "NOT_TAKEN"),
             "JUMP_ABSOLUTE" if ins.target_offset.unwrap_or_default() < ins.offset => {
                 (OpCodes::JUMP_BACKWARD, "JUMP_BACKWARD")
@@ -775,6 +794,9 @@ impl PyBridge {
                     PythonInstruction {
                         op_code: OpCodes::POP_TOP,
                         op_name: "POP_TOP".to_owned(),
+                        op_arg: None,
+                        arg_val: None,
+                        arg_repr: None,
                         target_offset: None,
                         ..ins.clone()
                     },

@@ -1,12 +1,15 @@
 //! Reconstructs source constructs that leave only compiler metadata behind.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
+use super::control_structures::combine_bool;
 use super::instruction_execution::{binary, call};
 use super::python_emitter::PythonEmitter;
 use super::structural_decompiler::{
-    DecodeResult, MAX_DEPTH, StructuralDecompiler, constant, name, strip_null,
+    DecodeResult, MAX_DEPTH, StructuralDecompiler, constant, fail, name, return_stmt, strip_null,
 };
 use crate::ast::ast_budget::AstBudget;
 use crate::ast::ast_nodes::{ExceptClause, ExprNode as Expr, StmtNode as Stmt};
@@ -21,6 +24,8 @@ pub(super) struct CompilerArtifacts {
     used_constants: BTreeSet<usize>,
     folded_constants: BTreeMap<usize, Expr>,
     explicit_empty_tuple_from: Option<usize>,
+    packed_positional_tuples: BTreeSet<usize>,
+    folded_annotation_guard: Option<usize>,
 }
 
 #[derive(Default)]
@@ -88,11 +93,230 @@ impl CompilerArtifacts {
                     first_possible = first_possible.max(position + 1);
                 }
             }
+            // An eager annotation can keep the True constant of a folded
+            // guard. Its slot precedes the first literal of the live suite.
+            result.folded_annotation_guard = code
+                .constants
+                .iter()
+                .zip(first_loads.windows(2))
+                .find_map(|(value, uses)| match (value, uses) {
+                    (Some(Value::Bool(true)), [None, Some(next)]) => Some(*next),
+                    _ => None,
+                });
         }
-        if version >= (3, 14) {
+        if version < (3, 14) {
+            result.find_packed_positional_tuples(code, version, &first_loads);
+        } else {
             result.recover_folds(code, &first_loads)?;
         }
+        if version >= (3, 10) {
+            result.recover_positive_operands(code, version, &first_loads)?;
+        }
+        if matches!(version, (3, 10..=13)) {
+            result.recover_retained_tests(code, version, &first_loads)?;
+        }
         Ok(result)
+    }
+
+    fn recover_retained_tests(
+        &mut self,
+        code: &PythonCodeObject,
+        version: (u32, u32),
+        first_loads: &[Option<usize>],
+    ) -> DecodeResult<()> {
+        let mut budget = AstBudget::new();
+        for (slot, (guard, positions)) in code
+            .constants
+            .iter()
+            .zip(first_loads.windows(2))
+            .enumerate()
+        {
+            let (test, op, live, dead) = match (guard, positions) {
+                (Some(Value::Bool(true)), [Some(first), Some(live)]) if live < first => {
+                    (true, "and", *live, slot + 1..slot + 1)
+                }
+                (Some(Value::Bool(false)), [None, _]) if version < (3, 12) => {
+                    let Some((next, live)) = first_loads
+                        .iter()
+                        .enumerate()
+                        .skip(slot + 1)
+                        .find_map(|(next, live)| live.map(|live| (next, live)))
+                    else {
+                        continue;
+                    };
+                    (false, "or", live, slot + 1..next)
+                }
+                _ => continue,
+            };
+            let Some(load) = code.instructions.get(live).filter(|load| {
+                load.op_name == "LOAD_CONST"
+                    && !load.is_jump_target
+                    && (test || load.starts_line.is_none())
+            }) else {
+                continue;
+            };
+            // Constant tests can reserve a slot before the live expression.
+            let Some(value) = load.arg_val.as_ref().filter(|value| preservable(value)) else {
+                continue;
+            };
+            let dead_values = code.constants.get(dead.clone()).unwrap_or_default();
+            if !dead_values.is_empty() {
+                let previous = first_loads
+                    .get(..slot)
+                    .and_then(|loads| loads.iter().rev().flatten().next())
+                    .copied();
+                let start = previous.map_or(0, |position| position + 1);
+                // A line-bearing NOP gives the dead literals a statement site
+                // of their own. Otherwise they can belong to a folded ternary.
+                if !dead_values
+                    .iter()
+                    .all(|value| value.as_ref().is_some_and(preservable))
+                    || !code
+                        .instructions
+                        .get(start..live)
+                        .is_some_and(|instructions| {
+                            instructions
+                                .iter()
+                                .all(|ins| ins.op_code != Op::NOP || ins.starts_line.is_none())
+                        })
+                {
+                    continue;
+                }
+            }
+            let operand = self
+                .folded_constants
+                .remove(&live)
+                .unwrap_or_else(|| constant(Some(value.clone())));
+            let condition = constant(Some(Value::Bool(test)));
+            let folded = if dead_values.is_empty() {
+                combine_bool(op, condition, operand)
+            } else {
+                let mut elements = Vec::new();
+                for value in dead_values {
+                    budget.collection_items(1, size_of::<Expr>())?;
+                    budget.value(value.as_ref(), 0)?;
+                    elements.push(constant(value.clone()));
+                }
+                Expr::TernaryExpr {
+                    condition: Box::new(condition),
+                    if_true: Box::new(Expr::ListExpr { elements }),
+                    if_false: Box::new(operand),
+                }
+            };
+            budget.expression(&folded)?;
+            self.folded_constants.insert(live, folded);
+            self.used_constants.insert(slot);
+            self.used_constants.extend(dead);
+        }
+        Ok(())
+    }
+
+    fn recover_positive_operands(
+        &mut self,
+        code: &PythonCodeObject,
+        version: (u32, u32),
+        first_loads: &[Option<usize>],
+    ) -> DecodeResult<()> {
+        let mut positions = BTreeMap::new();
+        let mut instructions = code.instructions.iter().enumerate().peekable();
+        while let Some((position, load)) = instructions.next() {
+            if load.op_code != Op::LOAD_CONST
+                || !load.arg_val.as_ref().is_some_and(positive_folds)
+                || !instructions.peek().is_some_and(|(_, ins)| {
+                    ins.op_code == Op::UNARY_POSITIVE
+                        || (ins.op_code == Op::CALL_INTRINSIC_1 && ins.op_arg == Some(5))
+                })
+            {
+                continue;
+            }
+            positions.insert(position, None);
+        }
+
+        // In 3.10–3.12 the literal eliminated by the short-circuit optimizer
+        // can remain in the pool between adjacent live constants.
+        if version < (3, 13) {
+            let mut previous_slot = 0;
+            let mut earliest = 0;
+            for (slot, &next) in first_loads.iter().enumerate() {
+                let Some(next) = next else { continue };
+                if let Some([Some(Value::String(text))]) = code.constants.get(previous_slot..slot)
+                    && !text.is_empty()
+                    && earliest < next
+                {
+                    let mut candidates = positions.range_mut(earliest..next);
+                    if let Some((_, guard)) = candidates.next()
+                        && candidates.next().is_none()
+                    {
+                        *guard = Some((previous_slot, text));
+                    }
+                }
+                previous_slot = slot + 1;
+                if code.constants.get(slot).is_some_and(Option::is_some) {
+                    earliest = earliest.max(next + 1);
+                }
+            }
+        }
+
+        let mut budget = AstBudget::new();
+        for (position, guard) in positions {
+            let Some(value) = code
+                .instructions
+                .get(position)
+                .and_then(|ins| ins.arg_val.as_ref())
+            else {
+                continue;
+            };
+            let operand = self
+                .folded_constants
+                .remove(&position)
+                .unwrap_or_else(|| constant(Some(value.clone())));
+            let guard = if let Some((slot, text)) = guard {
+                self.used_constants.insert(slot);
+                constant(Some(Value::String(text.clone())))
+            } else {
+                // An unoptimized unary plus would have folded a literal.
+                // A short circuit between identical operands delays that
+                // folding without introducing another literal into the pool.
+                operand.clone()
+            };
+            let operand = combine_bool("and", guard, operand);
+            budget.expression(&operand)?;
+            self.folded_constants.insert(position, operand);
+        }
+        Ok(())
+    }
+
+    fn find_packed_positional_tuples(
+        &mut self,
+        code: &PythonCodeObject,
+        version: (u32, u32),
+        first_loads: &[Option<usize>],
+    ) {
+        let mut earlier_literals = BTreeSet::new();
+        let mut latest_load = None;
+        for (value, first_load) in code.constants.iter().zip(first_loads) {
+            let Some(value) = value else { continue };
+            if let (Value::Tuple(items), Some(position)) = (value, first_load) {
+                // CALL_FUNCTION_EX's positional tuple is folded after codegen.
+                // Keyword literals can precede it in the pool but be loaded later.
+                let ordered_after_keywords = latest_load.is_some_and(|load| load > *position);
+                let has_folded_member = version < (3, 12)
+                    && items.iter().any(|item| {
+                        ConstantKey::for_literal(item.as_ref())
+                            .is_some_and(|key| earlier_literals.contains(&key))
+                    });
+                if !items.is_empty() && (ordered_after_keywords || has_folded_member) {
+                    self.packed_positional_tuples.insert(*position);
+                }
+            }
+            if let Some(position) = first_load {
+                latest_load = latest_load.max(Some(*position));
+            } else if version < (3, 12) {
+                if let Some(key) = ConstantKey::for_literal(Some(value)) {
+                    earlier_literals.insert(key);
+                }
+            }
+        }
     }
 
     fn recover_folds(
@@ -100,40 +324,57 @@ impl CompilerArtifacts {
         code: &PythonCodeObject,
         first_loads: &[Option<usize>],
     ) -> DecodeResult<()> {
+        let mut earliest = None;
+        let mut delayed_true = BTreeMap::new();
+        for (index, (value, position)) in code.constants.iter().zip(first_loads).enumerate().rev() {
+            if matches!(value, Some(Value::Bool(true)))
+                && let Some((here, later)) =
+                    position.zip(earliest).filter(|(here, later)| later < here)
+            {
+                let before = first_loads
+                    .get(index + 1)
+                    .copied()
+                    .flatten()
+                    .filter(|next| *next < here);
+                delayed_true.insert(index, before.unwrap_or(later));
+            }
+            // Folded tuples can be placed late in the pool even when all of
+            // their source operands precede this boolean. Only an out-of-order
+            // scalar literal can anchor the retained boolean to an earlier fold.
+            if let Some(position) = position.filter(|_| value.as_ref().is_some_and(preservable)) {
+                earliest =
+                    Some(earliest.map_or(position, |previous: usize| previous.min(position)));
+            }
+        }
         let mut latest = None;
         let prior_loads: Vec<_> = code
             .constants
             .iter()
             .zip(first_loads)
-            .map(|(value, position)| {
+            .enumerate()
+            .map(|(slot, (value, position))| {
                 let prior = latest;
-                if !value.as_ref().is_some_and(is_generated) {
+                if !(delayed_true.contains_key(&slot) || value.as_ref().is_some_and(is_generated)) {
                     latest = latest.max(*position);
                 }
                 prior
             })
             .collect();
-        let mut earliest = None;
-        let mut delayed_true = BTreeSet::new();
-        for (index, (value, position)) in code.constants.iter().zip(first_loads).enumerate().rev() {
-            if matches!(value, Some(Value::Bool(true)))
-                && position
-                    .zip(earliest)
-                    .is_some_and(|(here, later)| later < here)
-            {
-                delayed_true.insert(index);
-            }
-            if let Some(position) = position {
-                earliest =
-                    Some(earliest.map_or(*position, |previous: usize| previous.min(*position)));
-            }
-        }
         let mut operand = code
             .constants
             .first()
             .and_then(Option::as_ref)
             .filter(|_| !self.used_constants.contains(&0));
         let mut literal_slots = None;
+        let index_literals = || {
+            let mut slots = BTreeMap::new();
+            for (slot, value) in code.constants.iter().enumerate() {
+                if let Some(key) = ConstantKey::for_literal(value.as_ref()) {
+                    slots.entry(key).or_insert(slot);
+                }
+            }
+            slots
+        };
         let mut budget = AstBudget::new();
         for (position, instruction) in code.instructions.iter().enumerate() {
             if instruction.op_code != Op::LOAD_CONST
@@ -145,44 +386,98 @@ impl CompilerArtifacts {
                 continue;
             };
             if let Value::FrozenSet(set) = value {
-                let slots = literal_slots.get_or_insert_with(|| {
-                    let mut slots = BTreeMap::new();
-                    for (slot, value) in code.constants.iter().enumerate() {
-                        if let Some(key) = ConstantKey::for_literal(value.as_ref()) {
-                            slots.entry(key).or_insert(slot);
-                        }
-                    }
-                    slots
-                });
+                let slots = literal_slots.get_or_insert_with(index_literals);
                 if self.order_set_members(position, set, slots, &mut budget)? {
                     self.used_constants.insert(0);
                     operand = None;
                 }
                 continue;
             }
-            let delayed = instruction
+            if let (Some(first), Value::Tuple(items)) = (operand, value)
+                && items.len() >= 3
+                && code
+                    .instructions
+                    .get(position + 1)
+                    .is_some_and(|ins| ins.op_code == Op::LIST_EXTEND)
+                && let Some(member) = items.first().and_then(Option::as_ref)
+                && BytecodeComparer::values_equal(Some(first), Some(member), 0)?
+            {
+                // Folding a list display can retain its leading literal before
+                // the tuple loaded by LIST_EXTEND. The display restores that slot.
+                self.used_constants.insert(0);
+                operand = None;
+            }
+            if instruction.op_name == "LOAD_SMALL_INT"
+                && operand.is_some_and(|earlier| integer(earlier) == integer(value))
+            {
+                // A direct small-int load can account for the retained slot
+                // itself, with no arithmetic fold needed.
+                self.used_constants.insert(0);
+                operand = None;
+                continue;
+            }
+            let delayed_slot = instruction
                 .op_arg
                 .filter(|_| instruction.op_name == "LOAD_CONST")
                 .and_then(|arg| usize::try_from(arg).ok())
-                .and_then(|index| prior_loads.get(index).copied().flatten())
-                .is_some_and(|prior| prior > position);
+                .filter(|&slot| {
+                    prior_loads
+                        .get(slot)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|prior| prior > position)
+                });
             if let Some(folded) = operand
                 .and_then(|operand| fold_with_operand(operand, value))
-                .filter(|folded| !delayed || is_delayed_fold(folded))
+                .filter(|folded| delayed_slot.is_none() || is_delayed_fold(folded))
             {
                 budget.expression(&folded)?;
                 self.folded_constants.insert(position, folded);
                 self.used_constants.insert(0);
                 operand = None;
-            } else if delayed {
-                if let Some(folded) = delayed_fold(value) {
+            } else if let Some(slot) = delayed_slot {
+                let compound = match value {
+                    Value::String(text) => delayed_string_fold(
+                        text,
+                        slot,
+                        position,
+                        first_loads,
+                        literal_slots.get_or_insert_with(index_literals),
+                    ),
+                    Value::Tuple(items) => {
+                        delayed_tuple_fold(items, slot, position, code, first_loads)?
+                    }
+                    _ => None,
+                };
+                if let Some(folded) = compound.or_else(|| delayed_fold(value)) {
                     budget.expression(&folded)?;
                     self.folded_constants.insert(position, folded);
                 }
-            } else if integer(value) == Some(2) && delayed_true.pop_first().is_some() {
+            } else if integer(value) == Some(2)
+                && let Some((&slot, &before)) = delayed_true.first_key_value()
+                && position < before
+            {
+                delayed_true.remove(&slot);
                 let folded = fold(Value::Bool(true), "+", Value::Bool(true));
                 budget.expression(&folded)?;
                 self.folded_constants.insert(position, folded);
+            }
+        }
+        for (slot, before) in delayed_true {
+            let after = prior_loads
+                .get(slot)
+                .copied()
+                .flatten()
+                .map_or(0, |position| position + 1);
+            if after < before
+                && let Some((_, expression)) =
+                    self.folded_constants.range_mut(after..before).next_back()
+            {
+                // A folded conditional test can reserve True before an arithmetic result.
+                let folded =
+                    combine_bool("and", constant(Some(Value::Bool(true))), expression.clone());
+                budget.expression(&folded)?;
+                *expression = folded;
             }
         }
         Ok(())
@@ -239,9 +534,118 @@ impl CompilerArtifacts {
                 .explicit_empty_tuple_from
                 .is_none_or(|first| position < first)
     }
+
+    pub(super) fn is_packed_positional_tuple(&self, position: usize) -> bool {
+        self.packed_positional_tuples.contains(&position)
+    }
 }
 
 impl StructuralDecompiler<'_> {
+    pub(super) fn restore_empty_generator(&self, body: &mut Vec<Stmt>) -> DecodeResult<()> {
+        // The compiler can remove every yield while retaining the generator flag.
+        if self
+            .instrs
+            .iter()
+            .any(|ins| matches!(ins.op_code, Op::YIELD_VALUE | Op::LEGACY_YIELD_FROM))
+        {
+            return Err(fail("lost the body of a generator"));
+        }
+        let yield_statement = expression_statement(Expr::YieldExpr { value: None });
+        let guard = if self.version < (3, 14) {
+            Some(Value::Bool(false))
+        } else {
+            self.code
+                .constants
+                .iter()
+                .flatten()
+                .find(|&value| matches!(value, Value::Bool(false)) || integer(value) == Some(0))
+                .cloned()
+        };
+        if let Some(guard) = guard {
+            body.push(Stmt::IfStmt {
+                condition: Box::new(constant(Some(guard))),
+                then_body: vec![yield_statement],
+                else_body: Vec::new(),
+            });
+        } else if self.code.constants.iter().any(Option::is_none) {
+            body.push(Stmt::ReturnStmt {
+                value: None,
+                from_return_const: false,
+            });
+            body.push(yield_statement);
+        } else {
+            return Err(fail("unrecognized empty generator layout"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_folded_annotation_guard(&self, index: usize) -> bool {
+        let Some(first_load) = self.compiler_artifacts.folded_annotation_guard else {
+            return false;
+        };
+        let Some(statement) = self
+            .instrs
+            .get(..=index)
+            .and_then(|instrs| instrs.iter().rposition(|ins| ins.starts_line.is_some()))
+        else {
+            return false;
+        };
+        (statement..index).contains(&first_load)
+            && statement.checked_sub(1).is_some_and(|previous| {
+                matches!(self.op(previous), Some(Op::NOP | Op::SETUP_ANNOTATIONS))
+                    && self
+                        .instrs
+                        .get(previous)
+                        .is_some_and(|ins| ins.starts_line.is_some())
+            })
+    }
+
+    pub(super) fn suite_order(
+        &self,
+        first: Range<usize>,
+        second: Range<usize>,
+    ) -> Option<Ordering> {
+        let mut names = BTreeMap::new();
+        let mut constants = BTreeMap::new();
+        for (index, ins) in self
+            .instrs
+            .iter()
+            .enumerate()
+            .take(first.end.max(second.end))
+        {
+            if let Some(name) = name_operand(ins) {
+                names.entry(name).or_insert(index);
+            }
+            if matches!(
+                ins.op_name.as_str(),
+                "LOAD_CONST" | "RETURN_CONST" | "KW_NAMES"
+            ) && let Some(slot) = ins.op_arg.and_then(|arg| usize::try_from(arg).ok())
+                && self.code.constants.get(slot).is_some_and(|value| {
+                    // Before 3.14 a leading None can be reserved before codegen.
+                    self.version >= (3, 14) || value.is_some()
+                })
+            {
+                constants.entry(slot).or_insert(index);
+            }
+        }
+        let name_slot = |suite: &Range<usize>| {
+            self.code.names.iter().position(|name| {
+                names
+                    .get(name.as_str())
+                    .is_some_and(|index| suite.contains(index))
+            })
+        };
+        let constant_slot = |suite: &Range<usize>| {
+            constants
+                .iter()
+                .find_map(|(&slot, index)| suite.contains(index).then_some(slot))
+        };
+        name_slot(&first)
+            .zip(name_slot(&second))
+            .or_else(|| constant_slot(&first).zip(constant_slot(&second)))
+            .map(|(first, second)| first.cmp(&second))
+    }
+
     pub(super) fn plan_dead_branches(&self) -> DecodeResult<BTreeMap<usize, Stmt>> {
         let mut first_uses = BTreeMap::new();
         let mut sites = Vec::new();
@@ -340,13 +744,32 @@ impl StructuralDecompiler<'_> {
             .enumerate()
         {
             let Some(next) = next else { continue };
-            if let Some(values) = constants.get(start.max(guard)..slot).filter(|values| {
+            let first = start.max(guard);
+            if let Some(values) = constants.get(first..slot).filter(|values| {
                 !values.is_empty()
                     && values
                         .iter()
                         .all(|value| value.as_ref().is_some_and(preservable))
+                    && (first..slot)
+                        .all(|slot| !self.compiler_artifacts.used_constants.contains(&slot))
             }) {
-                if let Some(index) = dead_branch_site(sites, earliest, next) {
+                let site = dead_branch_site(sites, earliest, next).or_else(|| {
+                    // A folded conditional expression keeps the dead arm's
+                    // constants without leaving a NOP before the live arm.
+                    (start <= guard && earliest <= next)
+                        .then(|| self.instrs.get(earliest..=next))
+                        .flatten()
+                        .and_then(|instructions| {
+                            instructions
+                                .iter()
+                                .rposition(|ins| ins.starts_line.is_some())
+                        })
+                        .map(|offset| earliest + offset)
+                        .filter(|&site| {
+                            self.instrs.get(site).is_some_and(|ins| !ins.is_jump_target)
+                        })
+                });
+                if let Some(index) = site {
                     let branch = branches.entry(index).or_default();
                     for value in values
                         .iter()
@@ -367,7 +790,7 @@ impl StructuralDecompiler<'_> {
         Ok(())
     }
 
-    pub(super) fn discarded_finally_literal(&self) -> DecodeResult<Option<Expr>> {
+    pub(super) fn discarded_finally_literal(&mut self) -> DecodeResult<Option<Expr>> {
         if self.code.name == "<module>" || !(self.version == (3, 9) || self.version >= (3, 14)) {
             return Ok(None);
         }
@@ -392,11 +815,14 @@ impl StructuralDecompiler<'_> {
                     break;
                 }
             }
-            if !loaded && candidate.replace(value).is_some() {
+            if !loaded && candidate.replace((index, value)).is_some() {
                 return Ok(None);
             }
         }
-        Ok(candidate.cloned().map(|value| constant(Some(value))))
+        Ok(candidate.map(|(index, value)| {
+            self.compiler_artifacts.used_constants.insert(index);
+            constant(Some(value.clone()))
+        }))
     }
 
     pub(super) fn synthesize_dead_else(
@@ -461,6 +887,48 @@ impl StructuralDecompiler<'_> {
         Ok(vec![])
     }
 
+    pub(super) fn dead_except_else(
+        &self,
+        protected: Range<usize>,
+        dispatch: Range<usize>,
+    ) -> DecodeResult<Vec<Stmt>> {
+        if self.version != (3, 11) {
+            return Ok(Vec::new());
+        }
+        // Code generation visits a try's else suite before its handlers.
+        // A terminating body can leave its constants between those suites.
+        let slots = |range: Range<usize>| {
+            range.filter_map(|index| {
+                let ins = self.instrs.get(index)?;
+                (ins.op_code == Op::LOAD_CONST)
+                    .then(|| usize::try_from(ins.op_arg?).ok())
+                    .flatten()
+            })
+        };
+        let Some((first, last)) = slots(protected).max().zip(slots(dispatch).next()) else {
+            return Ok(Vec::new());
+        };
+        let Some(values) = self.code.constants.get(first + 1..last) else {
+            return Ok(Vec::new());
+        };
+        if values.is_empty()
+            || (first + 1..last).any(|slot| self.compiler_artifacts.used_constants.contains(&slot))
+            || !values
+                .iter()
+                .all(|value| value.as_ref().is_some_and(preservable))
+        {
+            return Ok(Vec::new());
+        }
+        let mut budget = AstBudget::new();
+        let mut elements = Vec::new();
+        for value in values {
+            budget.collection_items(1, size_of::<Expr>())?;
+            budget.value(value.as_ref(), 0)?;
+            elements.push(constant(value.clone()));
+        }
+        Ok(vec![expression_statement(Expr::ListExpr { elements })])
+    }
+
     pub(super) fn append_unused_name_references(
         &self,
         statements: &mut Vec<Stmt>,
@@ -481,6 +949,35 @@ impl StructuralDecompiler<'_> {
             if !value.is_empty() && !used.contains(value.as_str()) {
                 budget.collection_items(1, size_of::<Stmt>() + size_of::<Expr>() + value.len())?;
                 statements.push(expression_statement(name(value)));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_unreachable_literals(
+        &self,
+        statements: &mut Vec<Stmt>,
+        budget: &mut AstBudget,
+    ) -> DecodeResult<()> {
+        if self.version >= (3, 10)
+            || matches!(self.code.name.as_str(), "<module>" | "<lambda>")
+            || self.is_class_body()
+            || !always_terminates(statements, 0)
+        {
+            return Ok(());
+        }
+        // The old peephole optimizer removes unreachable returns after code
+        // generation. Their trailing literals are still in co_consts.
+        let first = self
+            .compiler_artifacts
+            .used_constants
+            .last()
+            .map_or(0, |i| i + 1);
+        for value in self.code.constants.iter().skip(first).flatten() {
+            if preservable(value) {
+                budget.collection_items(1, size_of::<Stmt>() + size_of::<Expr>())?;
+                budget.value(Some(value), 0)?;
+                statements.push(return_stmt(constant(Some(value.clone())), false));
             }
         }
         Ok(())
@@ -806,9 +1303,19 @@ fn always_terminates(statements: &[Stmt], depth: usize) -> bool {
     match statements.last() {
         Some(Stmt::ReturnStmt { .. } | Stmt::RaiseStmt { .. }) => true,
         Some(Stmt::TryStmt {
-            finally_body: Some(body),
-            ..
-        }) => always_terminates(body, depth + 1),
+            body,
+            handlers,
+            else_body,
+            finally_body,
+        }) => {
+            finally_body
+                .as_deref()
+                .is_some_and(|body| always_terminates(body, depth + 1))
+                || ((always_terminates(body, depth + 1) || always_terminates(else_body, depth + 1))
+                    && handlers.iter().all(|handler| {
+                        !handler.is_star && always_terminates(&handler.body, depth + 1)
+                    }))
+        }
         Some(Stmt::IfStmt {
             then_body,
             else_body,
@@ -911,7 +1418,8 @@ fn expression_statement(expression: Expr) -> Stmt {
 
 fn is_generated(value: &Value) -> bool {
     match value {
-        Value::Slice(_) | Value::Code(_) => true,
+        // Individual slice constants are entered in code generation order.
+        Value::Code(_) => true,
         Value::Tuple(values) | Value::Set(values) => values
             .iter()
             .any(|value| matches!(value, Some(Value::Slice(_)))),
@@ -925,6 +1433,18 @@ fn preservable(value: &Value) -> bool {
         Value::String(_)
             | Value::SurrogateString(_)
             | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::Long(_)
+            | Value::BigInteger(_)
+            | Value::Float(_)
+            | Value::Complex { .. }
+    )
+}
+
+fn positive_folds(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Bool(_)
             | Value::Integer(_)
             | Value::Long(_)
             | Value::BigInteger(_)
@@ -1209,20 +1729,136 @@ fn numeric_eq(expression: &Expr, expected: i32) -> bool {
     }
 }
 
+fn delayed_string_fold(
+    text: &str,
+    slot: usize,
+    position: usize,
+    first_loads: &[Option<usize>],
+    slots: &BTreeMap<ConstantKey<'_>, usize>,
+) -> Option<Expr> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let earlier = |part| {
+        slots
+            .get(&ConstantKey::String(part))
+            .copied()
+            .filter(|&operand| {
+                operand < slot
+                    && first_loads
+                        .get(operand)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|first| first > position)
+            })
+    };
+    // The final result can follow its constituent strings in the pool even
+    // when no instruction loads those strings until much later.
+    text.char_indices().skip(1).find_map(|(length, _)| {
+        let (left, right) = text.split_at_checked(length)?;
+        let right_slot = earlier(right)?;
+        let (unit, repeats) = repeated_string(left).unwrap_or((left, 1));
+        let left_slot = earlier(unit)?;
+        if left_slot.checked_add(1) != Some(right_slot) {
+            return None;
+        }
+        let left = if repeats > 1 {
+            fold(Value::String(unit.to_owned()), "*", Value::Long(repeats))
+        } else {
+            constant(Some(Value::String(unit.to_owned())))
+        };
+        Some(binary(
+            left,
+            "+",
+            constant(Some(Value::String(right.to_owned()))),
+        ))
+    })
+}
+
+fn delayed_tuple_fold(
+    items: &[Option<Value>],
+    slot: usize,
+    position: usize,
+    code: &PythonCodeObject,
+    first_loads: &[Option<usize>],
+) -> DecodeResult<Option<Expr>> {
+    let Some(previous) = slot.checked_sub(1).filter(|&previous| {
+        first_loads
+            .get(previous)
+            .copied()
+            .flatten()
+            .is_some_and(|first| first > position)
+    }) else {
+        return Ok(None);
+    };
+    let Some(Some(Value::Tuple(prefix))) = code.constants.get(previous) else {
+        return Ok(None);
+    };
+    if prefix.is_empty() || prefix.len() >= items.len() || items.len() > 256 {
+        return Ok(None);
+    }
+    for (left, right) in prefix.iter().zip(items) {
+        if !BytecodeComparer::values_equal(left.as_ref(), right.as_ref(), 0)? {
+            return Ok(None);
+        }
+    }
+    let Some(rest) = items.get(prefix.len()..) else {
+        return Ok(None);
+    };
+    Ok(Some(fold(
+        Value::Tuple(prefix.clone()),
+        "+",
+        Value::Tuple(rest.to_vec()),
+    )))
+}
+
+fn repeated_string(text: &str) -> Option<(&str, i64)> {
+    // Repeat only within CPython's folding limit.
+    if text.len() > 4096 {
+        return None;
+    }
+    for (length, _) in text
+        .char_indices()
+        .skip(1)
+        .take_while(|&(i, _)| i <= text.len() / 2)
+    {
+        if text.len() % length != 0 {
+            continue;
+        }
+        let unit = text.get(..length)?;
+        if text
+            .as_bytes()
+            .chunks_exact(length)
+            .all(|part| part == unit.as_bytes())
+        {
+            return Some((unit, i64::try_from(text.len() / length).ok()?));
+        }
+    }
+    None
+}
+
 fn delayed_fold(value: &Value) -> Option<Expr> {
     const FACTORS: [f64; 10] = [3.0, 2.0, 4.0, 0.5, 5.0, 7.0, 10.0, 0.25, 1.5, 2.5];
 
+    if let Value::String(text) = value {
+        let (unit, count) = repeated_string(text)?;
+        return Some(fold(
+            Value::String(unit.to_owned()),
+            "*",
+            Value::Long(count),
+        ));
+    }
     if matches!(
         value,
         Value::Integer(_) | Value::Long(_) | Value::BigInteger(_)
     ) {
+        if positive_integer(value).is_some_and(|target| target >= 256 && target.is_power_of_two()) {
+            return integer_fold(&Value::Integer(1), value);
+        }
         if integer(value).is_some_and(|value| value.unsigned_abs() < 1_000_000_000) {
             return None;
         }
         if let Some(target) = positive_integer(value) {
-            if target.is_power_of_two() {
-                return integer_fold(&Value::Integer(1), value);
-            }
             for base in (2..=10).rev() {
                 if let Some(exponent) = power_exponent(target, base) {
                     return Some(fold(

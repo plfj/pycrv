@@ -29,6 +29,7 @@ pub(super) struct LoopRegion {
     pub(super) break_at: Option<usize>,
     pub(super) iterator: bool,
     pub(super) inlined_break: bool,
+    pub(super) terminal_break: bool,
 }
 
 /// Reconstructs the syntax tree for one normalized Python code object.
@@ -48,6 +49,7 @@ pub struct StructuralDecompiler<'a> {
     pub(super) private_scope: Option<&'a str>,
     pub(super) private_attributes: &'a [Option<Value>],
     pub(super) in_comprehension: bool,
+    pub(super) in_type_param_default: bool,
     pub(super) global_reads: BTreeSet<&'a str>,
     pub(super) type_params: Vec<TypeParameter>,
     pub(super) type_param_budget: AstBudget,
@@ -83,8 +85,7 @@ impl<'a> StructuralDecompiler<'a> {
         );
         // Classes use a non-function scope with a name supplied by the class
         // definition. Their nested functions inherit that private-name scope.
-        let private_scope =
-            (code.flags & 0x02 == 0 && !code.name.starts_with('<')).then_some(code.name.as_str());
+        let private_scope = is_class_body(code).then_some(code.name.as_str());
         let private_attributes = if version >= (3, 13) && private_scope.is_some() {
             instrs
                 .windows(2)
@@ -124,6 +125,7 @@ impl<'a> StructuralDecompiler<'a> {
             private_scope,
             private_attributes,
             in_comprehension: false,
+            in_type_param_default: false,
             global_reads: BTreeSet::new(),
             type_params: Vec::new(),
             type_param_budget: AstBudget::new(),
@@ -149,9 +151,23 @@ impl<'a> StructuralDecompiler<'a> {
         })
     }
 
+    pub(super) fn child<'code>(&self, code: &'code PythonCodeObject) -> StructuralDecompiler<'code>
+    where
+        'a: 'code,
+    {
+        let mut child = StructuralDecompiler::new(code);
+        child.depth = self.depth;
+        if child.private_scope.is_none() {
+            child.private_scope = self.private_scope;
+            child.private_attributes = self.private_attributes;
+        }
+        child
+    }
+
     fn decompile_body(&mut self) -> DecodeResult<Vec<Stmt>> {
         self.code.validate_control_flow()?;
         self.compiler_artifacts = CompilerArtifacts::build(self.code, self.version)?;
+        self.prepare_class_annotations()?;
         self.dead_branches = self.plan_dead_branches()?;
         let mut statements =
             self.decompile_range(0..self.instrs.len(), &mut SymbolicStack::default())?;
@@ -212,6 +228,7 @@ impl<'a> StructuralDecompiler<'a> {
             self.merge_trailing_conditional_return(&mut statements)?;
         }
         self.append_unused_name_references(&mut statements, &mut budget)?;
+        self.append_unreachable_literals(&mut statements, &mut budget)?;
         AstBudget::new().statements(&statements)?;
         SyntheticCleanupPass::clean_statements(statements)
     }
@@ -224,6 +241,10 @@ impl<'a> StructuralDecompiler<'a> {
         let original = name.strip_prefix('_')?.strip_prefix(class)?;
         (original.starts_with("__") && !original.ends_with("__") && !original.contains('.'))
             .then_some(original)
+    }
+
+    pub(super) fn is_class_body(&self) -> bool {
+        is_class_body(self.code)
     }
 
     pub(super) fn attribute_spelling<'name>(&self, name: &'name str) -> &'name str {
@@ -241,13 +262,26 @@ impl<'a> StructuralDecompiler<'a> {
     }
 
     fn merge_trailing_conditional_return(&self, statements: &mut Vec<Stmt>) -> DecodeResult<()> {
-        if self
-            .instrs
-            .iter()
-            .rposition(|ins| matches!(ins.op_code, Op::RETURN_VALUE | Op::RETURN_CONST))
-            .is_some_and(|last| self.returns_borrowed_local(last))
-        {
+        let mut returns = self.instrs.iter().enumerate().rev().filter_map(|(i, ins)| {
+            matches!(ins.op_code, Op::RETURN_VALUE | Op::RETURN_CONST).then_some(i)
+        });
+        let Some(last) = returns.next() else {
             return Ok(());
+        };
+        if self.returns_borrowed_local(last) {
+            return Ok(());
+        }
+        if matches!(self.version, (3, 12 | 13)) {
+            // A chained comparison can copy a standalone return into its cleanup
+            // path. Merging the returns would remove that copy from the bytecode.
+            let previous = returns.next().and_then(|index| self.source_line_at(index));
+            let last = self.source_line_at(last);
+            if previous.zip(last).is_some_and(|(a, b)| a != b)
+                && (self.version == (3, 13)
+                    || returns.next().and_then(|index| self.source_line_at(index)) == last)
+            {
+                return Ok(());
+            }
         }
         while let [
             ..,
@@ -331,7 +365,7 @@ impl<'a> StructuralDecompiler<'a> {
             let before = statements.len();
             let at_statement = stack.count() == 0;
             let next = self
-                .decompile_at(index, range.end, stack, &mut statements)
+                .decompile_at(index, &range, stack, &mut statements)
                 .map_err(|error| {
                     FailFastException::new(
                         format!("Error executing [{ins}] at index {index}: {error}"),
@@ -350,6 +384,7 @@ impl<'a> StructuralDecompiler<'a> {
                         || (ins.op_code == Op::NOP
                             && next == index + 1
                             && statements.len() == before)
+                        || (ins.op_code != Op::NOP && ins.starts_line.is_some())
                         || self.is_implicit_none_return(index..range.end))
                 {
                     statements.insert(before.min(statements.len()), branch.clone());
@@ -364,14 +399,25 @@ impl<'a> StructuralDecompiler<'a> {
     fn decompile_at(
         &mut self,
         index: usize,
-        end: usize,
+        range: &Range<usize>,
         stack: &mut SymbolicStack,
         statements: &mut Vec<Stmt>,
     ) -> DecodeResult<usize> {
+        let end = range.end;
         let ins = self.instruction(index)?;
         if let Some(next) = self.inlined_iterator_break(index, end) {
             statements.push(Stmt::BreakStmt);
             return Ok(next);
+        }
+        if self
+            .loops
+            .last()
+            .is_some_and(|region| region.terminal_break)
+            && let Some(after) = self.constant_return_end(index, end)
+            && self.is_implicit_none_return(index..after)
+        {
+            statements.push(Stmt::BreakStmt);
+            return Ok(self.after_terminal(after - 1, end));
         }
         if self
             .loops
@@ -388,7 +434,7 @@ impl<'a> StructuralDecompiler<'a> {
         if let Some(next) = self.skip_inline_exit_cleanup(index, end) {
             return Ok(next);
         }
-        if let Some(next) = self.try_annotation_marker(index, end, statements) {
+        if let Some(next) = self.try_annotation_marker(index, end, range.start == 0, statements) {
             return Ok(next);
         }
         if let Some((statement, next)) = self.try_except_return(index, end, stack)? {
@@ -401,6 +447,12 @@ impl<'a> StructuralDecompiler<'a> {
         ) {
             return Ok(end);
         }
+        if ins.op_code == Op::LEGACY_SETUP_FINALLY
+            && let Some((body, next)) = self.try_loop(index, end, stack)?
+        {
+            statements.extend(body);
+            return Ok(next);
+        }
         if let Some((region, next)) = self.try_legacy_try(index, end, stack)? {
             statements.extend(region);
             return Ok(next);
@@ -410,25 +462,7 @@ impl<'a> StructuralDecompiler<'a> {
             return Ok(next);
         }
         if is_jump(ins.op_code) {
-            let target = self.require_target(ins)?;
-            if let Some(statement) = self.loop_jump(target) {
-                statements.push(statement);
-                return Ok(index + 1);
-            }
-            if target > index {
-                if target >= end
-                    && self.code.name == "<lambda>"
-                    && self.op(target) == Some(Op::RETURN_VALUE)
-                {
-                    // Legacy lambdas can jump out of one arm to a shared return.
-                    self.execute_instruction(target, stack, statements)?;
-                }
-                return Ok(target.min(end));
-            }
-            return Err(fail(format!(
-                "unrecognized back edge to offset {}",
-                self.instruction(target)?.offset
-            )));
+            return self.decompile_jump(index, end, stack, statements);
         }
         if let Some((statement, next)) = self.try_import(index, end)? {
             statements.push(statement);
@@ -442,8 +476,11 @@ impl<'a> StructuralDecompiler<'a> {
             stack.push_checked(value)?;
             return Ok(next);
         }
-        if let Some((value, next)) = self.try_inlined_comprehension(index, end, stack)? {
-            stack.push_checked(value)?;
+        if let Some((comprehension, next)) = self.try_inlined_comprehension(index, end, stack)? {
+            stack.push_checked(comprehension.value)?;
+            if let Some(store) = comprehension.store {
+                self.execute_instruction(store, stack, statements)?;
+            }
             return Ok(next);
         }
         if let Some((body, next)) = self.try_loop(index, end, stack)? {
@@ -511,6 +548,42 @@ impl<'a> StructuralDecompiler<'a> {
             return Ok(self.after_terminal(index, end));
         }
         Ok(index + 1)
+    }
+
+    fn decompile_jump(
+        &mut self,
+        index: usize,
+        end: usize,
+        stack: &mut SymbolicStack,
+        statements: &mut Vec<Stmt>,
+    ) -> DecodeResult<usize> {
+        if let Some((region, next)) = self.try_empty_except(index, end, stack)? {
+            statements.extend(region);
+            return Ok(next);
+        }
+        if let Some((value, next)) = self.try_legacy_folded_ternary(index, end, stack)? {
+            stack.push_checked(value)?;
+            return Ok(next);
+        }
+        let target = self.require_target(self.instruction(index)?)?;
+        if let Some(statement) = self.loop_jump(target) {
+            statements.push(statement);
+            return Ok(index + 1);
+        }
+        if target <= index {
+            return Err(fail(format!(
+                "unrecognized back edge to offset {}",
+                self.instruction(target)?.offset
+            )));
+        }
+        if target >= end
+            && self.code.name == "<lambda>"
+            && self.op(target) == Some(Op::RETURN_VALUE)
+        {
+            // Legacy lambdas can jump out of one arm to a shared return.
+            self.execute_instruction(target, stack, statements)?;
+        }
+        Ok(target.min(end))
     }
 
     pub(super) fn after_terminal(&self, index: usize, end: usize) -> usize {
@@ -628,6 +701,10 @@ impl<'a> StructuralDecompiler<'a> {
         self.active_kw_names = saved_keywords;
         Ok(result?.is_empty().then_some(stack))
     }
+}
+
+fn is_class_body(code: &PythonCodeObject) -> bool {
+    code.flags & 0x02 == 0 && !code.name.starts_with('<')
 }
 
 pub(super) fn fail(message: impl Into<String>) -> FailFastException {
@@ -765,6 +842,7 @@ pub(super) fn expression_name(expr: &Expr) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -943,8 +1021,9 @@ def cleanup(flag):
     fn assert_roundtrip(version: &str, source: &str) {
         let path = Path::new("roundtrip.py");
         let version = Some(version);
-        if PythonLocator::find(path, version).is_err() {
-            return;
+        match PythonLocator::find(path, version) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            result => drop(result.expect("probe CPython")),
         }
         let original = PyBridge::load_source(source, version).expect("compile fixture");
         let statements = StructuralDecompiler::new(&original)
@@ -1261,7 +1340,7 @@ def cleanup(flag):
     }
 
     #[test]
-    fn rejects_byte_literal_expansion_over_the_ast_budget() {
+    fn rejects_folded_list_expansion_over_the_ast_budget() {
         let mut instructions = named_instructions(&[
             (Op::BUILD_LIST, None, None),
             (Op::LOAD_CONST, None, None),
@@ -1269,9 +1348,11 @@ def cleanup(flag):
             (Op::STORE_NAME, Some("items"), None),
         ]);
         let count = MAX_AST_BYTES / (size_of::<Expr>() + size_of::<Option<Value>>()) + 1;
-        instructions[1].arg_val = Some(Value::Bytes(vec![0; count]));
+        instructions[1].arg_val = Some(Value::Tuple(vec![Some(Value::Integer(0)); count]));
         let code = code(instructions);
-        let error: FailFastException = StructuralDecompiler::new(&code).decompile().unwrap_err();
+        let Err(error) = StructuralDecompiler::new(&code).decompile() else {
+            panic!("folded list expansion exceeded the construction budget");
+        };
         assert!(error.to_string().contains("construction budget"), "{error}");
     }
 

@@ -86,6 +86,7 @@ impl OpCodes {
         LEGACY_BUILD_SET_UNPACK = 1029,
         LEGACY_LOAD_CLASSDEREF = 1030,
         IMPORT_STAR = 1031,
+        TO_BOOL = 1032,
         LOAD_LOCALS = 87,
         POP_EXCEPT = 89,
         STORE_NAME = 90,

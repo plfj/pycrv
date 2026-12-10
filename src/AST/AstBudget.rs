@@ -113,7 +113,12 @@ impl AstBudget {
         depth: usize,
     ) -> Result<(), FailFastException> {
         for parameter in parameters {
-            self.type_parameter(&parameter.name, parameter.bound.as_deref(), depth)?;
+            self.type_parameter(
+                &parameter.name,
+                parameter.bound.as_deref(),
+                parameter.default.as_deref(),
+                depth,
+            )?;
         }
         Ok(())
     }
@@ -122,10 +127,11 @@ impl AstBudget {
         &mut self,
         name: &str,
         bound: Option<&Expr>,
+        default: Option<&Expr>,
         depth: usize,
     ) -> Result<(), FailFastException> {
         self.charge(size_of::<TypeParameter>() + name.len())?;
-        self.expressions(bound, depth)
+        self.expressions(bound.into_iter().chain(default), depth)
     }
 
     pub(crate) fn collection_items(

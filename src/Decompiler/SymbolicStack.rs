@@ -139,6 +139,14 @@ impl SymbolicStack {
 
     /// Removes the top `count` values and returns them in original stack order.
     pub fn pop_count(&mut self, count: i32) -> Result<Vec<ExprNode>, FailFastException> {
+        self.pop_count_with(count, |expr, _| expr)
+    }
+
+    pub(super) fn pop_count_with<T>(
+        &mut self,
+        count: i32,
+        mut convert: impl FnMut(ExprNode, Option<usize>) -> T,
+    ) -> Result<Vec<T>, FailFastException> {
         let size = self.count();
         let Some(start) = usize::try_from(count)
             .ok()
@@ -154,7 +162,7 @@ impl SymbolicStack {
             .drain(start..)
             .map(|item| {
                 self.bytes -= item.bytes;
-                Arc::unwrap_or_clone(item.expr)
+                convert(Arc::unwrap_or_clone(item.expr), item.load_index)
             })
             .collect())
     }
